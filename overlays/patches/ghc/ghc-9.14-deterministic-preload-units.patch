@@ -1,0 +1,11 @@
+--- a/compiler/GHC/Unit/State.hs
++++ b/compiler/GHC/Unit/State.hs
+@@ -1679,7 +1679,7 @@ mkUnitState logger cfg = do
+   -- NB: preload IS important even for type-checking, because we
+   -- need the correct include path to be set.
+   --
+-  let preload1 = nonDetKeysUniqMap (filterUniqMap (isJust . uv_explicit) vis_map)
++  let preload1 = Set.toList $ Set.fromList $ nonDetKeysUniqMap (filterUniqMap (isJust . uv_explicit) vis_map)
+
+       -- add default preload units if they can be found in the db
+       basicLinkedUnits = fmap (RealUnit . Definite)
