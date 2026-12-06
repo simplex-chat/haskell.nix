@@ -629,6 +629,99 @@ lib.runTests {
     };
   };
 
+  # Blank lines inside the block (#1952): the fields after them are still
+  # part of it, and the blank lines after its last line stay in the
+  # following text.
+  testParseBlockBlankLines = {
+    expr = __toJSON (haskellLib.parseSourceRepositoryPackageBlock "cabal.project" {} {} "" ''
+        type: git
+        location: https://github.com/ican-group/haskell.nix.git
+
+        tag: 487eea1c249537d34c27f6143dff2b9d5586c657
+        subdir:
+
+          dir1
+          dir2
+        --sha256: 077j5j3j86qy1wnabjlrg4dmqy1fv037dyq3xb8ch4ickpxxs123
+
+      -- end of block
+    '');
+    expected = __toJSON {
+      followingText = "\n-- end of block\n";
+      indentation = "";
+      sourceRepo = testRepoData // { subdirs = ["dir1" "dir2"]; };
+    };
+  };
+
+  # Blank lines that only follow the block split as they always have.
+  testParseBlockTrailingBlankLines = {
+    expr = __toJSON (haskellLib.parseSourceRepositoryPackageBlock "cabal.project" {} {} "" ''
+        type: git
+        location: https://github.com/ican-group/haskell.nix.git
+        tag: 487eea1c249537d34c27f6143dff2b9d5586c657
+        --sha256: 077j5j3j86qy1wnabjlrg4dmqy1fv037dyq3xb8ch4ickpxxs123
+
+
+      -- end of block
+    '');
+    expected = __toJSON {
+      followingText = "\n\n-- end of block\n";
+      indentation = "";
+      sourceRepo = testRepoData // { subdirs = ["."]; };
+    };
+  };
+
+  # A blank line straight after the header, and a comment that is not
+  # indented, are skipped like the blank lines between fields (#1952).
+  testParseBlockLeadingBlankAndComment = {
+    expr = __toJSON (haskellLib.parseSourceRepositoryPackageBlock "cabal.project" {} {} "" ''
+
+        type: git
+        location: https://github.com/ican-group/haskell.nix.git
+      -- the pinned commit
+        tag: 487eea1c249537d34c27f6143dff2b9d5586c657
+        --sha256: 077j5j3j86qy1wnabjlrg4dmqy1fv037dyq3xb8ch4ickpxxs123
+      -- end of block
+    '');
+    expected = __toJSON {
+      followingText = "-- end of block\n";
+      indentation = "";
+      sourceRepo = testRepoData // { subdirs = ["."]; };
+    };
+  };
+
+  # Text after the block that split the same way before #1952 still does:
+  # lines with only spaces, and indented comments, that follow a blank line
+  # after the block stay in the following text; a line with only spaces
+  # straight after the block is still part of it.
+  testParseBlockFollowingTextUnchanged = {
+    expr = map (block: (haskellLib.parseSourceRepositoryPackageBlock "cabal.project" {} {} "" block).followingText) [
+      "  type: git\n  location: https://github.com/ican-group/haskell.nix.git\n  tag: 487eea1c249537d34c27f6143dff2b9d5586c657\n\n  \n\npackages: .\n"
+      "  type: git\n  location: https://github.com/ican-group/haskell.nix.git\n  tag: 487eea1c249537d34c27f6143dff2b9d5586c657\n\n  -- packages\npackages: .\n"
+      "  type: git\n  location: https://github.com/ican-group/haskell.nix.git\n  tag: 487eea1c249537d34c27f6143dff2b9d5586c657\n  \npackages: .\n"
+    ];
+    expected = [
+      "\n  \n\npackages: .\n"
+      "\n  -- packages\npackages: .\n"
+      "packages: .\n"
+    ];
+  };
+
+  # A `repository` block keeps the fields after blank lines too (#1952).
+  testParseRepositoryBlockBlankLines = {
+    expr = map (field: lib.hasInfix "\n  ${field}\n"
+      (haskellLib.parseRepositoryBlock evalPackages "cabal.project" null {} (throw "nix-tools is not needed") ''
+        foo
+
+          url: https://example.com/foo
+
+          secure: True
+
+        packages: .
+      '').repoContents.buildCommand) [ "url: https://example.com/foo" "secure: True" ];
+    expected = [ true true ];
+  };
+
   # A commented-out `-- --sha256:` line must be dropped (not appended to the
   # previous field), and a `--` inside a value (no leading whitespace) is not
   # a comment.
@@ -649,6 +742,59 @@ lib.runTests {
         subdirs = ["."];
       };
     };
+  };
+
+  # A `sha256map` entry wins over a (wrong) `--sha256` comment (#2305).
+  testParseBlockSha256mapOverridesComment = {
+    expr = (haskellLib.parseSourceRepositoryPackageBlock "cabal.project"
+      { ${testRepoData.url}.${testRepoData.rev} = testRepoData.sha256; } {} "" ''
+        type: git
+        location: https://github.com/ican-group/haskell.nix.git
+        tag: 487eea1c249537d34c27f6143dff2b9d5586c657
+        --sha256: 0000000000000000000000000000000000000000000000000000
+      -- end of block
+    '').sourceRepo.sha256;
+    expected = testRepoData.sha256;
+  };
+
+  # A `sha256map` without an entry for this tag leaves the comment in use.
+  testParseBlockSha256mapOtherTagKeepsComment = {
+    expr = (haskellLib.parseSourceRepositoryPackageBlock "cabal.project"
+      { ${testRepoData.url}.other-tag = "0000000000000000000000000000000000000000000000000000"; } {} "" ''
+        type: git
+        location: https://github.com/ican-group/haskell.nix.git
+        tag: 487eea1c249537d34c27f6143dff2b9d5586c657
+        --sha256: 077j5j3j86qy1wnabjlrg4dmqy1fv037dyq3xb8ch4ickpxxs123
+      -- end of block
+    '').sourceRepo.sha256;
+    expected = testRepoData.sha256;
+  };
+
+  # Without a comment, a `sha256map` with the location but not the tag is an
+  # error (not a silent, unhashed fetch).
+  testParseBlockSha256mapMissingTagThrows = {
+    expr = (builtins.tryEval (haskellLib.parseSourceRepositoryPackageBlock "cabal.project"
+      { ${testRepoData.url}.other-tag = testRepoData.sha256; } {} "" ''
+        type: git
+        location: https://github.com/ican-group/haskell.nix.git
+        tag: 487eea1c249537d34c27f6143dff2b9d5586c657
+      -- end of block
+    '').sourceRepo.sha256).success;
+    expected = false;
+  };
+
+  # The same for a `repository` block, keyed by its `url`.
+  testParseRepositoryBlockSha256mapOverridesComment = {
+    expr = (haskellLib.parseRepositoryBlock evalPackages "cabal.project"
+      { "https://example.com/overlay" = "sha256-tyeqsCew1ptGCrNAIrw5R2sz+oSqWbWrd/wDAPh1hMs="; } {}
+      evalPackages.haskell-nix.nix-tools-unchecked ''
+        overlay
+          url: https://example.com/overlay
+          secure: True
+          --sha256: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+        -- end of block
+    '').repoContents.outputHash;
+    expected = "sha256-tyeqsCew1ptGCrNAIrw5R2sz+oSqWbWrd/wDAPh1hMs=";
   };
 
   # Verify that parseBlockLines (called inside parseSourceRepositoryPackageBlock)
@@ -741,6 +887,83 @@ lib.runTests {
       expected = [
         "coverage: True" "debug-info: 0" "optimization: True" "shared: False"
       ];
+    };
+
+  # A `file+noindex` repository (#2296) adds nothing to the Hackage package
+  # set or to `CABAL_DIR`.  Planning points its `url:` at a copy in the store;
+  # the v2 shell points it at the directory, with `#shared-cache`.
+  testParseNoIndexRepositoryBlock =
+    let
+      dir = evalPackages.emptyDirectory;
+      block = haskellLib.parseRepositoryBlock evalPackages "cabal.project" {}
+        { "file+noindex:///home/me/local-packages" = dir; }
+        evalPackages.haskell-nix.nix-tools-unchecked ''
+          local
+            url: file+noindex:///home/me/local-packages#shared-cache
+          -- end of block
+      '';
+    in {
+      expr = {
+        inherit (block) name hackage repo fixedBlock shellBlock;
+        inherit (block.noIndexRepo) placeholder;
+        # The `inputMap` entry, found without the URL's fragment.
+        dir = block.noIndexRepo.dir == dir;
+      };
+      expected = {
+        name = "local"; hackage = {}; repo = {};
+        fixedBlock = "local\n  url: file+noindex:${block.noIndexRepo.copy}\n-- end of block\n";
+        shellBlock = "local\n  url: file+noindex:${dir}#shared-cache\n-- end of block\n";
+        placeholder = "haskell-nix-noindex-repo:local";
+        dir = true;
+      };
+    };
+
+  # Without an `inputMap` entry the directory cannot be read when planning,
+  # even if the URL names a store path.
+  testNoIndexRepositoryNeedsInputMap = {
+    expr = map (url: (builtins.tryEval (haskellLib.parseRepositoryBlock evalPackages "cabal.project" {} {}
+      evalPackages.haskell-nix.nix-tools-unchecked ''
+        local
+          url: ${url}
+        -- end of block
+    '').fixedBlock).success) [
+      "file+noindex:///home/me/local-packages"
+      "file+noindex://${evalPackages.emptyDirectory}"
+    ];
+    expected = [ false false ];
+  };
+
+  # Only the repository's own `url:` line is rewritten, not other text that
+  # contains or extends the URL; and a project without such a repository is
+  # unchanged.
+  testNoIndexRepositoryRewrite =
+    let
+      dir = evalPackages.emptyDirectory;
+      parse = text: haskellLib.parseRepositories evalPackages "cabal.project" {}
+        { "file+noindex:///a/pkgs" = dir; }
+        evalPackages.haskell-nix.nix-tools-unchecked text;
+      withRepo = parse ''
+        packages: .
+        -- url: file+noindex:///a/pkgs-old
+
+        repository local
+          url: file+noindex:///a/pkgs
+
+        -- also file+noindex:///a/pkgs
+        package foo
+          ghc-options: -O0
+      '';
+      noRepo = "packages: .\n";
+    in {
+      expr = {
+        before = lib.hasInfix "-- url: file+noindex:///a/pkgs-old\n" withRepo.fixedProjectFile;
+        after = lib.hasInfix "\n-- also file+noindex:///a/pkgs\n" withRepo.fixedProjectFile;
+        planning = lib.hasInfix "\nrepository local\n  url: file+noindex:${builtins.storeDir}/" withRepo.fixedProjectFile;
+        shell = lib.hasInfix (builtins.unsafeDiscardStringContext
+          "\nrepository local\n  url: file+noindex:${dir}#shared-cache\n") withRepo.shellProjectFile;
+        unchanged = with parse noRepo; [ fixedProjectFile shellProjectFile ] == [ noRepo noRepo ];
+      };
+      expected = { before = true; after = true; planning = true; shell = true; unchanged = true; };
     };
 
   testParseRepositoryBlock =

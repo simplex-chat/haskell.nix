@@ -13,7 +13,7 @@ let
       "9.8" = "9.8.4";
       "9.10" = "9.10.3";
       "9.12" = "9.12.4";
-      "9.14" = "9.14.1";
+      "9.14" = "9.14.2";
     };
     gitInputs = {
       ghc96X = "9.6.7";
@@ -55,13 +55,29 @@ in {
               if final.buildPackages.haskell.compiler ? ghc967 then "ghc967"
               else if final.buildPackages.haskell.compiler ? ghc964 then "ghc964"
               else "ghc902";
+            bootAlex = version: final.buildPackages.haskell-nix.tool nixpkgsBootCompiler "alex" {
+              compilerSelection = p: p.haskell.compiler;
+              inherit version;
+              index-state = final.haskell-nix.internalHackageIndexState;
+              materialized = ../materialized/alex-${version}/${nixpkgsBootCompiler};
+            };
             bootPkgsGhc94 = bootPkgs // {
-                alex = final.buildPackages.haskell-nix.tool nixpkgsBootCompiler "alex" {
-                  compilerSelection = p: p.haskell.compiler;
-                  version = "3.2.7.1";
-                  index-state = final.haskell-nix.internalHackageIndexState;
-                  materialized = ../materialized/alex-3.2.7.1/${nixpkgsBootCompiler};
-                };
+                # The lexers alex 3.2.7.1 generates read `alex_check` before
+                # checking that the index is not negative (the read is an
+                # unboxed `let`, so it is not lazy).  Natively that reads
+                # memory just before the table, and the result is never used.
+                # In the JavaScript backend the table is a `DataView`, and
+                # `getInt16` of a negative offset throws a `RangeError`: a
+                # ghcjs build of Cabal-syntax could not lex any `.cabal` file
+                # (`alex_base` of the start state is negative), so every
+                # custom `Setup` failed in `configure`.  alex 3.3.0.0 moved the
+                # read under the check.  Only ghcjs compilers use the newer
+                # alex, so no other compiler is rebuilt.  3.4.0.1, not 3.5.2.0:
+                # 3.5.2 no longer defines the `alexScanUser` that GHC's own
+                # lexer has an `INLINE` pragma for before 9.12.3.
+                alex = bootAlex
+                  (if final.stdenv.targetPlatform.isGhcjs or false
+                    then "3.4.0.1" else "3.2.7.1");
                 happy = final.buildPackages.haskell-nix.tool nixpkgsBootCompiler "happy" {
                   compilerSelection = p: p.haskell.compiler;
                   version = "1.20.0";
@@ -172,7 +188,10 @@ in {
                 ++ onWindows (fromUntil "9.8.1"  "9.8.2"  ./patches/ghc/win-linker-no-null-deref-9.6.patch)
                 ++ onWindows (until              "9.0"    ./patches/ghc/ghc-8.10-windres-invocation.patch)
                 ++ onWindows (fromUntil "9.0"    "9.4"    ./patches/ghc/ghc-9.0-windres-invocation.patch)
-                ++ onWindows (from      "9.12"            ./patches/ghc/ghc-9.12-windows-rts-symbols.patch)
+                ++ onWindows (fromUntil "9.12"   "9.14.2" ./patches/ghc/ghc-9.12-windows-rts-symbols.patch)
+                # 9.14.2 added rts_EINTR to the same symbol list (the ghc915 pin predates it)
+                ++ onWindows (fromUntil "9.14.2" "9.15"   ./patches/ghc/ghc-9.14.2-windows-rts-symbols.patch)
+                ++ onWindows (from      "9.15"            ./patches/ghc/ghc-9.12-windows-rts-symbols.patch)
                 ++ fromUntil "9.4.5"  "9.4.9"         ./patches/ghc/ghc-9.4.5-include-order-fix.patch
                 ++ fromUntil "9.6.2"  "9.6.7"         ./patches/ghc/ghc-9.4.5-include-order-fix.patch
                 ++ fromUntil "9.6.1"  "9.6.7"         ./patches/ghc/MR10116.patch
@@ -330,7 +349,12 @@ in {
                 ++ fromUntil "9.12"  "9.12.4"  ./patches/ghc/ghc-9.12-Cabal-3.14.patch
                 ++ fromUntil "9.12.4"  "9.13"  ./patches/ghc/ghc-9.12.4-Cabal-3.14.patch
                 ++ fromUntil "9.12"  "9.12.3"  ./patches/ghc/ghc-9.12-alex-3.5.2.0.patch
-                ++ fromUntil "9.14"  "9.15"  ./patches/ghc/ghc-9.14-Cabal-3.14.patch
+                ++ fromUntil "9.14"  "9.14.2"  ./patches/ghc/ghc-9.14-Cabal-3.14.patch
+                # 9.14.2 dropped genprimopcode's gen_hs_source (the GHC.Prim
+                # source generator), so the --prim-module half of the 9.14.1
+                # patch no longer applies. This variant keeps only the
+                # --wrappers-module additions.
+                ++ fromUntil "9.14.2"  "9.15"  ./patches/ghc/ghc-9.14.2-Cabal-3.14.patch
 
                 # This patch will make windows stop emitting absolute relocations. This is one way in which binutils 2.36+ (with ASLR enabled), will just choke on the
                 # assembly we generate because it's always absolute (32bit) addressing modes.
@@ -383,11 +407,11 @@ in {
 
                 # See https://gitlab.haskell.org/ghc/ghc/-/merge_requests/15096
                 ++ fromUntil "9.6" "9.12.4" ./patches/ghc/ghc-16bit-elf-section-header-overflow.patch
-                # 9.14.1 shipped without the fix (upstream has it only from 10.0).  Without it
+                # 9.14.1 shipped without the fix (9.14.2 has it).  Without it
                 # the RTS linker takes section names from whichever section is #0xffff and can
                 # run arbitrary data as a `.init` function when loading the >65280-section
                 # profiled ghc-internal object (TH segfault in aarch64-musl build-profiled).
-                ++ fromUntil "9.14" "9.15" ./patches/ghc/ghc-16bit-elf-section-header-overflow.patch
+                ++ fromUntil "9.14" "9.14.2" ./patches/ghc/ghc-16bit-elf-section-header-overflow.patch
 
                 # TimerManager: registering threads publish only evaluated timeout queues.
                 # See https://gitlab.haskell.org/ghc/ghc/-/issues/9809 and
@@ -1299,6 +1323,44 @@ in {
                 src-spec.needsBooting = true;
 
                 ghc-patches = ghc-patches "9.14.1";
+            });
+            ghc9142 = traceWarnOld "9.14" (final.callPackage ../compiler/ghc {
+                extra-passthru = { buildGHC = final.buildPackages.haskell-nix.compiler.ghc9142; };
+
+                bootPkgs = bootPkgsGhc94 // {
+                  ghc = if final.stdenv.buildPlatform != final.stdenv.targetPlatform
+                    then final.buildPackages.buildPackages.haskell-nix.compiler.ghc9142
+                    else final.buildPackages.buildPackages.haskell.compiler.ghc9142
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc9141
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc9124
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc9123
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc9122
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc9121
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc9101
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc984
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc983
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc982
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc981
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc967
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc966
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc965
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc964
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc963
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc962
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc945
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc944
+                          or final.buildPackages.buildPackages.haskell.compiler.ghc943;
+                };
+                inherit sphinx;
+
+                buildLlvmPackages = final.buildPackages.llvmPackages_19;
+                llvmPackages = final.llvmPackages_19;
+
+                src-spec.file = final.haskell-nix.sources.ghc9142;
+                src-spec.version = "9.14.2";
+                src-spec.needsBooting = true;
+
+                ghc-patches = ghc-patches "9.14.2";
             });
         } // (__listToAttrs (final.lib.mapAttrsToList (source-name: ver:
           let

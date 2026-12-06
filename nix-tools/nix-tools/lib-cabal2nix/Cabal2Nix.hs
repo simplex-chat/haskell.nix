@@ -32,8 +32,6 @@ import Distribution.Types.VersionRange
 import Distribution.CabalSpecVersion
 import Distribution.Compiler
 import Distribution.Simple.BuildToolDepends (desugarBuildTool)
-import Distribution.ModuleName (ModuleName)
-import qualified Distribution.ModuleName as ModuleName
 
 import Data.String (fromString, IsString)
 
@@ -50,6 +48,9 @@ data Src
   = Path FilePath
   | Repo String (Maybe String)
   | Git String String (Maybe String) (Maybe String)
+  | Tarball String String (Maybe String)
+    -- ^ An archive fetched with @fetchzip@: its URL, the @sha256@ of the
+    -- unpacked tree and the subdirectory the package is in.
   deriving Show
 
 pkgs, hsPkgs, errorHandler, pkgconfPkgs, flags :: Text
@@ -123,14 +124,9 @@ class IsComponent a where
   getBuildInfo :: a -> BuildInfo
   getMainPath :: a -> Maybe FilePath
   getMainPath _ = Nothing
-  modules :: a -> [ModuleName]
-  modules = otherModules . getBuildInfo
 
 instance IsComponent Library where
   getBuildInfo = libBuildInfo
-  modules a = otherModules (getBuildInfo a)
-      <> exposedModules a
-      <> signatures a
 
 instance IsComponent ForeignLib where
   getBuildInfo = foreignLibBuildInfo
@@ -271,6 +267,16 @@ srcToNix _ (Git url rev mbSha256 mbPath)
     [ "postUnpack"
       $= mkStr (fromString $ "sourceRoot+=/" <> root <> "; echo source root reset to $sourceRoot")
     | Just root <- [mbPath] ]
+srcToNix _ (Tarball url sha256 mbPath)
+  = mkNonRecSet $
+    [ "src" $= applyMkDefault (mkSym pkgs @. "fetchzip" @@ mkNonRecSet
+      [ "url"    $= mkStr (fromString url)
+      , "sha256" $= mkStr (fromString sha256)
+      ])
+    ] <>
+    [ "postUnpack"
+      $= mkStr (fromString $ "sourceRoot+=/" <> root <> "; echo source root reset to $sourceRoot")
+    | Just root <- [mbPath] ]
 
 -- This logic is hard coded in `cabal-install` see:
 -- * Distribution.Client.HttpUtils.isOldHackageURI
@@ -335,7 +341,6 @@ toNixGenericPackageDescription isLocal detailLevel gpd = mkNonRecSet
                   if detailLevel == MinimalDetails
                     then []
                     else
-                      [ "modules"      $= toNix mods | Just mods <- [shakeTree . fmap (fmap ModuleName.toFilePath . modules) $ comp ] ] ++
                       [ "asmSources"   $= toNix (fmap getSymbolicPath <$> src)  | Just src  <- [shakeTree . fmap (asmSources   . getBuildInfo) $ comp ] ] ++
                       [ "cmmSources"   $= toNix (fmap getSymbolicPath <$> src)  | Just src  <- [shakeTree . fmap (cmmSources   . getBuildInfo) $ comp ] ] ++
                       [ "cSources"     $= toNix (fmap getSymbolicPath <$> src)  | Just src  <- [shakeTree . fmap (cSources     . getBuildInfo) $ comp ] ] ++
