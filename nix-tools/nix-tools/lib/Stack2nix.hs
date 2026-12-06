@@ -7,17 +7,18 @@ module Stack2nix
   ) where
 
 import qualified Data.Text as T
+import Data.List (isPrefixOf)
 import Data.String (fromString)
 
 import Control.Monad.Trans.Maybe
 import Control.Monad.IO.Class (liftIO)
-import Control.Monad (unless, forM, forM_)
+import Control.Monad (unless, when, forM, forM_)
 import Control.Monad.Extra (unlessM)
 
 import qualified Data.Map as M (fromListWith, toList)
 import System.FilePath ((<.>), (</>), takeDirectory, dropFileName)
 import System.Directory (createDirectoryIfMissing, doesDirectoryExist, doesFileExist)
-import System.IO (IOMode(..), openFile, hClose)
+import System.IO (IOMode(..), openFile, hClose, hPutStrLn, stderr)
 import Data.Yaml (decodeFileEither)
 
 import Nix.Expr
@@ -26,7 +27,7 @@ import Prettyprinter (Doc)
 import Prettyprinter.Render.Text (hPutDoc)
 
 import Distribution.Types.PackageId (PackageIdentifier(..))
-import Distribution.Nixpkgs.Fetch (DerivationSource(..), Source(..), Hash(..), fetch)
+import Distribution.Nixpkgs.Fetch (DerivationSource(..), Source(..), Hash(..), fetch, fetchWith)
 import Distribution.Simple.Utils (shortRelativePath)
 import Distribution.Text (simpleParse)
 import Distribution.Pretty (Pretty(..))
@@ -35,10 +36,10 @@ import Cabal2Nix hiding (Git)
 import qualified Cabal2Nix as C2N
 import Cabal2Nix.Util
 
-import NixTools.Cache (appendCache, cacheHits)
+import NixTools.Cache (appendCache, cacheHits, pruneCache)
 import Stack2nix.CLI (Args(..))
 import Stack2nix.Project
-import Stack2nix.Stack (Stack(..), Dependency(..), Location(..), PackageFlags, GhcOptions, GhcOptionsValue(..))
+import Stack2nix.Stack (Stack(..), Dependency(..), Location(..), PackageFlags, GhcOptions, GhcOptionsValue(..), archiveCacheRev)
 import Stack2nix.External.Resolve
 
 import qualified Data.HashMap.Strict as HM
@@ -48,18 +49,34 @@ doStack2nix :: Args -> IO ()
 doStack2nix args = do
   let pkgsNix = argOutputDir args </> "pkgs.nix"
       defaultNix = argOutputDir args </> "default.nix"
-  pkgs <- stackexpr args
+  stack <- resolvedStack args
+  pkgs <- stack2nix args stack
   writeDoc pkgsNix (prettyNix pkgs)
   unlessM (doesFileExist defaultNix) $ do
     writeFile defaultNix defaultNixContents
+  -- Only once everything else has been written.
+  when (argPruneCache args) $ pruneStackCache args stack
 
 stackexpr :: Args -> IO NExpr
-stackexpr args =
+stackexpr args = stack2nix args =<< resolvedStack args
+
+resolvedStack :: Args -> IO Stack
+resolvedStack args =
   do evalue <- decodeFileEither (argStackYaml args)
      case evalue of
        Left e -> error (show e)
-       Right value -> stack2nix args
-                      =<< resolveSnapshot (argStackYaml args) value
+       Right value -> resolveSnapshot (argStackYaml args) value
+
+-- | @--prune-cache@: drop the cache rows the dependencies of this stack.yaml
+-- did not use.
+pruneStackCache :: Args -> Stack -> IO ()
+pruneStackCache args (Stack _ _ pkgs _ _) =
+  pruneCache (argCacheFile args) (concatMap cacheKeys pkgs) >>= \case
+    Nothing -> hPutStrLn stderr $ "stack-to-nix: could not prune "
+      <> argCacheFile args <> " (left as it was)"
+    Just 0 -> return ()
+    Just removed -> hPutStrLn stderr $ "stack-to-nix: removed " <> show removed
+      <> " unused or damaged entries from " <> argCacheFile args
 
 stack2nix :: Args -> Stack -> IO NExpr
 stack2nix args (Stack resolver compiler pkgs pkgFlags ghcOpts) =
@@ -148,6 +165,15 @@ writeDoc file doc =
      hClose handle
 
 
+-- | The cache keys (@(url, rev, subdir)@) a dependency's bindings are
+-- looked up and recorded under in 'packages2nix'.  Keep this in step with
+-- the 'cacheHits' and 'appendCache' calls there: @--prune-cache@ removes the
+-- rows of every other key.
+cacheKeys :: Dependency -> [(String, String, String)]
+cacheKeys (DVCS (Git url rev) _ subdirs) = [ (url, rev, subdir) | subdir <- subdirs ]
+cacheKeys (Archive url _ _ subdirs) = [ (url, archiveCacheRev, subdir) | subdir <- subdirs ]
+cacheKeys _ = []
+
 -- makeRelativeToCurrentDirectory
 packages2nix :: Args -> [Dependency] -> IO [(T.Text, Binding NExpr)]
 packages2nix args pkgs =
@@ -186,8 +212,48 @@ packages2nix args pkgs =
                     -- generated too.
                     forM allHits $ \( pkg, nix ) ->
                       return (fromString pkg, fromString pkg $= mkPath False nix)
+       (Archive url _ nixSha256 subdirs) ->
+         do hits <- forM subdirs $ \subdir -> liftIO $ cacheHits (argCacheFile args) url archiveCacheRev subdir
+            let generateBindings
+                  | "http://" `isPrefixOf` url || "https://" `isPrefixOf` url =
+                      runMaybeT (fetchWith (False, "url", ["--unpack", "--print-path"])
+                                   (Source url "" (maybe UnknownHash Certain nixSha256))) >>= \case
+                        Just (DerivationSource{..}, dir) -> archiveBindings url derivHash subdirs dir
+                        Nothing -> error ("stack-to-nix: could not fetch the archive " ++ url)
+                  | otherwise =
+                      -- A local archive file is unpacked by haskell.nix
+                      -- (`stackProject`), which hands us the result in the cache.
+                      error ("stack-to-nix: the archive " ++ url ++ " is a local file;"
+                             ++ " use haskell.nix's `stackProject`, which unpacks it, for that")
+            if any null hits
+              then generateBindings
+              else do
+                let allHits = concat hits
+                (and <$> forM allHits (\( _, nix ) -> doesFileExist (argOutputDir args </> nix))) >>= \case
+                  False -> generateBindings
+                  True -> forM allHits $ \( pkg, nix ) ->
+                    return (fromString pkg, fromString pkg $= mkPath False nix)
        _ -> return []
   where relPath = shortRelativePath (argOutputDir args) (dropFileName (argStackYaml args))
+        -- The bindings for the packages of an unpacked archive (in @dir@,
+        -- whose unpacked tree has the hash @hash@), recording them in the
+        -- cache as for git repositories.
+        archiveBindings :: String -> String -> [FilePath] -> FilePath -> IO [(T.Text, Binding NExpr)]
+        archiveBindings url hash subdirs dir = fmap concat . forM subdirs $ \subdir -> do
+          cabalFiles <- findCabalFiles (argHpackUse args) (dir </> subdir)
+          forM cabalFiles $ \cabalFile -> do
+            let pkg = cabalFilePkgName cabalFile
+                nix = pkg <.> "nix"
+                nixFile = argOutputDir args </> nix
+                subdir' = if subdir == "." then Nothing else Just subdir
+                src = Just $ C2N.Tarball url hash subdir'
+            createDirectoryIfMissing True (takeDirectory nixFile)
+            writeDoc nixFile =<<
+              prettyNix <$> cabal2nix True (argDetailLevel args) src cabalFile
+            cacheHits (argCacheFile args) url archiveCacheRev subdir >>= \case
+              [hit] | hit == (pkg, nix) -> return ()
+              _ -> appendCache (argCacheFile args) url archiveCacheRev subdir hash pkg nix
+            return (fromString pkg, fromString pkg $= mkPath False nix)
         cabalFromPath
           :: String      -- URL
           -> String      -- Revision

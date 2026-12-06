@@ -50,6 +50,56 @@ extra-deps:
   # nix-sha256: 003lm3pm024vhbfmii7xcdd9v2rczpflxf7gdl2pyxia7p014i8z
 ```
 
+### Archives
+
+Archive `extra-deps` (an `archive:` or `url:` entry, or a bare `http(s)`
+URL) need a hash too.  Either pantry's `sha256` of the archive file, which
+stack itself checks, or a `# nix-sha256` comment with the hash of the
+unpacked archive will do (for a bare URL, use `sha256map`, below, with the
+URL as the key and the `nix-sha256` as the value):
+
+```
+extra-deps:
+- archive: https://hackage.haskell.org/package/acme-missiles-0.3/acme-missiles-0.3.tar.gz
+  sha256: e563d8b524017a06b32768c4db8eff1f822f3fb22a90320b7e414402647b735b
+- url: https://github.com/zoominsoftware/HaskellNet-SSL/archive/5b4f4ab49a6321b57f6dbeba64a7f4bb8ffa5cbc.tar.gz
+  # nix-sha256: <nix-prefetch-url --unpack <url>>
+```
+
+When the stack.yaml gives neither, haskell.nix looks the archive's URL up in
+the `stack.yaml.lock` file next to it (see below).  Without any hash it
+fetches the archive with `builtins.fetchTarball`, which only works outside
+pure evaluation (flakes and restricted mode need a hash).  An `archive:` path
+that is not a URL is a local archive file, relative to the `stack.yaml` file.
+As with stack, `subdirs` are relative to the archive's top-level directory
+when it has just one.
+
+### stack.yaml.lock
+
+stack records the hashes of what it fetched in a `stack.yaml.lock` file (for
+a `stackYaml` other than `stack.yaml`, the same name with `.lock` added).
+When that file is in the project source (a lock your source filter leaves
+out, such as an untracked one with `cleanGit`, is not read), haskell.nix uses
+the `sha256` it records for:
+
+* archive `extra-deps` that have no hash in the `stack.yaml` (or
+  `sha256map`), and
+* a resolver given as a URL (a custom snapshot), when `resolverSha256` is
+  not set.
+
+A hash given any of those other ways takes precedence over the lock.
+
+These are pantry's hashes of the downloaded files, which Nix checks as it
+fetches them.  Git `extra-deps` still need a `# nix-sha256` comment or a
+`sha256map` entry: their lock entries give the commit and a pantry tree key,
+which is not a hash Nix can use.  (stack locks a `github:` entry as an
+archive of GitHub's tarball, but haskell.nix fetches it with git, so it too
+needs one.)  The lock is read as stack writes it; one reformatted by another
+tool (for instance with indented list items) may not be understood, and
+haskell.nix warns when it finds no hashes in a lock that has URLs.  Lock entries are looked up by URL, so ones
+for URLs the `stack.yaml` no longer names are ignored; a file that changed at
+the same URL fails the hash check, as it does for stack.
+
 ## Avoiding modifying cabal.project and stack.yaml
 
 In some cases we cannot modify the `cabal.project` or `stack.yaml` file to add
@@ -60,6 +110,11 @@ pandoc includes a `cabal.project` file on hackage which includes a
 ```nix
 {{#include source-repository-hashes/default.nix}}
 ```
+
+In a `cabal.project`, a `sha256map` entry takes precedence over a `--sha256`
+comment for the same repository, so it can also correct a wrong hash in a
+`cabal.project` you cannot edit (a trace notes when the two differ).  In a
+`stack.yaml` a `# nix-sha256:` comment still wins over `sha256map`.
 
 ## Private repositories
 
@@ -135,3 +190,33 @@ inputMap = {
   "git@github.com:my-org/my-private-repo.git" = inputs.my-private-repo;
 };
 ```
+
+## Local no-index repositories (`file+noindex`)
+
+A cabal `repository` can also be a directory of package tarballs
+(`<package>-<version>.tar.gz`) with no index:
+
+```cabal
+repository my-local-packages
+  url: file+noindex:///home/me/my-local-packages
+```
+
+The directory has to be in the Nix store to be read when haskell.nix plans
+the project, so pass it in with `inputMap`, keyed by the `url` as written in
+the `cabal.project` file:
+
+```nix
+inputMap = {
+  "file+noindex:///home/me/my-local-packages" = ./my-local-packages;
+};
+```
+
+haskell.nix plans with a copy of the directory that has its
+`noindex.cache` already made (so `#shared-cache` makes no difference to the
+plan), and builds each package from its tarball in the directory, fetched by
+the hash cabal recorded in the plan.  For a repository declared in
+`cabalProjectLocal`, the `cabal.project.local` that a `builderVersion = 2`
+`shellFor` shell writes points at the directory with `#shared-cache`, so the
+shell's `cabal` keeps its cache in its own `CABAL_DIR`.  A repository in
+`cabal.project` itself is read by the shell's `cabal` as written, so there
+its `url` has to name the directory on your machine.

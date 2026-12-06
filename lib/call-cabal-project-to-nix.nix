@@ -32,6 +32,8 @@
                      #       "https://raw.githubusercontent.com/input-output-hk/hackage-overlay-ghcjs/bfc363b9f879c360e0a0460ec0c18ec87222ec32"
                      #         = "sha256-g9xGgJqYmiczjxjQ5JOiK5KUUps+9+nlNGI/0SpSOpg=";
                      #     };
+                     # An entry here takes precedence over a `--sha256`
+                     # comment for the same repository.
 , inputMap ? {}
                      # An alternative to providing a `sha256` handy for flakes
                      # cabal.project file:
@@ -339,10 +341,17 @@ in let
     # Directories in `dirsWithCabalFiles` have already passed `parentFilter`,
     # so it is only called here for files we want, for `subDir`'s parents
     # and for the directories of imported files.
+    #
+    # When there are no `.cabal` or `package.yaml` files at all, keep every
+    # directory (as before #2582).  Otherwise a source holding only directories
+    # would come out empty and trip the "Did you forget to 'git add -A'?" check
+    # in the plan-nix build (#290), which is meant for sources that really are
+    # empty.
     filter = path: type:
       if type == "directory"
         then dirsWithCabalFiles ? ${path}
-          || (pkgs.lib.hasPrefix (path + "/") (origSrcSubDir + "/")
+          || (dirsWithCabalFiles == {}
+              || pkgs.lib.hasPrefix (path + "/") (origSrcSubDir + "/")
               || pkgs.lib.any (pkgs.lib.hasPrefix (path + "/")) importedFiles)
             && parentFilter path type
         else isCabalFile path && parentFilter path type
@@ -441,6 +450,7 @@ let
                     # we have to omit the argument completely.
                     // pkgs.lib.optionalAttrs (repoData ? ref) { inherit (repoData) ref; }
                     // pkgs.lib.optionalAttrs (repoData ? rev) { inherit (repoData) rev; }
+                    // fetchgitTreeArgs
                     // pkgs.lib.optionalAttrs isSsh sshFetchGitArgs);
                 in if isSsh
                   then drv
@@ -454,18 +464,23 @@ let
           # locations go to `builtins.fetchGit` instead, which runs as the
           # user at eval time and uses their ssh agent and config.
           isSsh = pkgs.haskell-nix.haskellLib.isSshGitUrl repoData.url;
-          sshFetchGitArgs =
-            # Like `fetchgit` (and `nix-prefetch-git`, which is how a
-            # `--sha256` is usually worked out): include submodules and
-            # ignore `export-ignore` attributes (which Nix only applies, and
-            # only accepts the argument for, from 2.20).
+          # The tree `fetchgit` (and `nix-prefetch-git`, which is how a
+          # `--sha256` is usually worked out) fetches: with submodules, and
+          # without applying `export-ignore` attributes (which Nix only does,
+          # and only accepts the argument for, from 2.20).  A location
+          # without a hash needs this as well as an ssh one: the `--sha256`
+          # suggested above is worked out from that source, and has to match
+          # what `fetchgit` checks once it is added (for a repository with
+          # submodules it never did, #1219).
+          fetchgitTreeArgs =
             { submodules = true; }
-            // pkgs.lib.optionalAttrs (builtins.compareVersions builtins.nixVersion "2.20" >= 0) { exportIgnore = false; }
+            // pkgs.lib.optionalAttrs (builtins.compareVersions builtins.nixVersion "2.20" >= 0) { exportIgnore = false; };
+          sshFetchGitArgs =
             # cabal's `tag:` is a full commit hash (`rev`), or a tag, branch
             # or abbreviated commit hash (`ref`).  `builtins.fetchGit` only
             # resolves those last three when it fetches all the refs; a
             # full hash is found without that.
-            // pkgs.lib.optionalAttrs (!(repoData ? rev)) { allRefs = true; }
+            pkgs.lib.optionalAttrs (!(repoData ? rev)) { allRefs = true; }
             # With a hash, check it, and give the source the name (and so
             # the store path) `fetchgit` would have.  Nix still fetches it
             # over ssh (or reuses its own fetcher cache in ~/.cache/nix); a
@@ -541,16 +556,21 @@ let
         evalPackages cabalProjectFileName sha256map inputMap nix-tools sourceRepoFixedProjectFile;
     in {
       sourceRepos = sourceReposBuild;
-      inherit (repoResult) repos extra-hackages;
+      inherit (repoResult) repos extra-hackages noIndexRepos;
       # The input text with every `source-repository-package` block
-      # rewritten to a `file://` minimal git repo in the store.  Only
+      # rewritten to a `file://` minimal git repo in the store (and every
+      # `file+noindex` repository's URL to its copy for planning, see
+      # `parseNoIndexRepositoryBlock` in lib/cabal-project-parser.nix).  Only
       # `plan-to-nix` consumed this before (via `makeFixedProjectFile`);
       # `fixedCabalProjectLocal` below hands the same rewrite to the v2
-      # shell, which writes the text out for the *user's* cabal to read.
-      fixedProjectFile = sourceRepoFixedProjectFile;
+      # shell, which writes the text out for the *user's* cabal to read
+      # (`shellProjectFile`: a `file+noindex` repository is the directory
+      # itself there).
+      fixedProjectFile = repoResult.fixedProjectFile;
+      inherit (repoResult) shellProjectFile;
       makeFixedProjectFile = ''
         HOME=$(mktemp -d)
-        cp -f ${evalPackages.writeText "cabal.project" sourceRepoFixedProjectFile} ./cabal.project
+        cp -f ${evalPackages.writeText "cabal.project" repoResult.fixedProjectFile} ./cabal.project
         chmod +w -R ./cabal.project
       '' + pkgs.lib.strings.concatStrings (
             map (f: ''
@@ -571,7 +591,21 @@ let
             '')
               (pkgs.lib.lists.range 0 ((builtins.length sourceReposEval) - 1))
               sourceReposEval
-          );
+          )
+        # Likewise the copies of the `file+noindex` repositories made for
+        # planning: `plan.json` names the repository instead (and so does the
+        # Cabal2Nix output, which records the copy as a package's `src`), and
+        # lib/load-cabal-plan.nix looks the name up in `noIndexRepos`.  A
+        # repository the plan takes nothing from is not in `plan.json`, so
+        # this must not fail when there is nothing to replace (plain
+        # `--replace`, like the rest of this script, as `--replace-quiet` is
+        # not in the older nixpkgs versions).
+        + pkgs.lib.strings.concatMapStrings (r: ''
+            substituteInPlace $tmp${subDir'}/dist-newstyle/cache/plan.json --replace ${r.copy} ${r.placeholder}
+            for a in $(grep -rl ${r.copy} $tmp${subDir'}/dist-newstyle/cabal-files); do
+              substituteInPlace $a --replace ${r.copy} '"${r.placeholder}"'
+            done
+          '') repoResult.noIndexRepos;
     };
 
   # `cabalProjectRewrite` (identity by default) is a `text -> text` hook set by
@@ -606,7 +640,7 @@ let
   fixedCabalProjectLocal =
     if cabalProjectLocal == null || cabalProjectLocal == ""
       then cabalProjectLocal
-      else (replaceSourceRepos cabalProjectLocal).fixedProjectFile;
+      else (replaceSourceRepos cabalProjectLocal).shellProjectFile;
 
   platformString = p: with p.parsed; "${cpu.name}-${vendor.name}-${kernel.name}";
 
@@ -825,7 +859,7 @@ let
 
     export CABAL_DIR=${dotCabalDir}
 
-    make-install-plan ${
+    { make-install-plan ${
           # Setting the desired `index-state` here in case it is not
           # in the cabal.project file. This will further restrict the
           # packages used by the solver (cached-index-state >= index-state-max).
@@ -850,6 +884,23 @@ let
         ${pkgs.lib.optionalString (ghc.targetPrefix == "js-unknown-ghcjs-")
             "--ghcjs --with-ghcjs=js-unknown-ghcjs-ghc --with-ghcjs-pkg=js-unknown-ghcjs-ghc-pkg"} \
         ${configureArgs}
+    } 2>&1 | tee $TMPDIR/make-install-plan.log || {${
+      # A package location that does not exist, a glob that matches nothing,
+      # or a directory with no `.cabal` file is very often a new package
+      # whose files git does not track yet: a flake, or a `cleanGit` source,
+      # has only the files git tracks, and cabal's message does not say so
+      # (#1047).  The project's directories without a `.cabal` (or
+      # `package.yaml`) file are left out of the source too (#2582).  The
+      # `{ }` keeps a `configureArgs` that ends in a newline inside the
+      # pipe, and stdenv sets `pipefail`, so this runs when
+      # `make-install-plan` fails, with its exit status.
+      ""}
+      status=$?
+      if grep -Eq "The package (location .* does not (exist|match any files)|directory .* does not contain any .cabal file)" $TMPDIR/make-install-plan.log; then
+        echo "Is it a new package?  A flake or cleanGit source only has the files git tracks: did you forget to 'git add' it?"
+      fi
+      exit $status
+    }
 
     mkdir -p $out
 
@@ -933,6 +984,9 @@ in {
   inherit hpackCabalFiles;
   inherit index-state-max src;
   inherit (fixedProject) sourceRepos extra-hackages;
+  # The directories of the `file+noindex` repositories, by repository name.
+  noIndexRepos = pkgs.lib.listToAttrs
+    (map (r: pkgs.lib.nameValuePair r.name r.dir) fixedProject.noIndexRepos);
   inherit fixedCabalProjectLocal;
   inherit dotCabalDir;
   # Zero-length string carrying context from rawCabalProject.
