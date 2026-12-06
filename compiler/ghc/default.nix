@@ -554,7 +554,7 @@ let
       #        disableLargeAddress space conditional on iOS = true.
       + lib.optionalString (stdenv.targetPlatform.isDarwin && stdenv.targetPlatform.isAarch64)
         " '*.*.ghc.c.opts += -optc-mcpu=apple-a7 -optc-march=armv8-a+norcpc'"
-      + lib.optionalString (disableLargeAddressSpace && stdenv.targetPlatform.isDarwin && stdenv.targetPlatform.isAarch64 && builtins.compareVersions ghc-version "9.10" >= 0)
+      + lib.optionalString (disableLargeAddressSpace && stdenv.targetPlatform.is64bit && builtins.compareVersions ghc-version "9.10" >= 0)
         " '*.rts.cabal.configure.opts += --configure-option=--disable-large-address-space'"
       + lib.optionalString (targetPlatform.isAndroid && targetPlatform.isAarch32)
         " 'stage1.*.ghc.c.opts += -optc-march=armv7-a -optc-mfloat-abi=softfp -optc-mfpu=vfpv3-d16'"
