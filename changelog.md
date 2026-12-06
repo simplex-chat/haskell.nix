@@ -1,6 +1,144 @@
 This file contains a summary of changes to Haskell.nix and `nix-tools`
 that will impact users.
 
+## December 6, 2026
+
+  * The GHCs haskell.nix builds itself (all but `ghc914-sh`) have a
+    `.small` variant (`haskell-nix.compiler.ghc9142.small`): the same
+    compiler built without profiling libraries or Haddock documentation,
+    for dev shells, container images and CI caches.  It is a separate GHC
+    build.  Use it as a toolchain rather than as a project's
+    `compiler-nix-name`: it lists no profiled RTS ways, which
+    haskell.nix's eval-time stand-in for GHC assumes.  The GHC derivation
+    also takes `enableHaddockDocs ? true`, and `enableLibraryProfiling =
+    false` now takes effect for hadrian builds (GHC 9.4 and later),
+    which used to ignore it.  Existing compilers are unchanged.
+
+## December 2, 2026
+
+  * Added GHC 9.14.2 (`ghc9142`).  `ghc914` (and `ghc914llvm`) now
+    mean 9.14.2, and `ghc9141` now warns that 9.14.2 is the latest 9.14
+    release.
+
+## December 1, 2026
+
+  * A component's haddock derivation now uses only the `doc` output of
+    its dependencies' haddock derivations.  It used to read their docs
+    package DBs from their `configFiles` output too, which a
+    `shellFor { withHoogle = true; }` does not keep alive: once the
+    garbage collector had removed those, any change below a package
+    rebuilt the haddock derivation of every package in the closure, docs
+    included (Nix warned "rewriting hashes in '…-haddock'; cross
+    fingers", #1063).  The links to transitive dependencies' docs are now
+    listed in each haddock derivation's `doc` output
+    (`nix-support/haddock-links`).  Every haddock derivation is rebuilt
+    once.
+
+  * A blank line, or a comment that is not indented, inside a
+    `source-repository-package` or `repository` stanza in `cabal.project`
+    no longer ends the stanza (cabal skips such lines).  The fields after
+    it (`tag`, `subdir`, `--sha256`, `url`, `secure`, ...) were dropped, so
+    the project failed with a missing attribute or a plan for the wrong
+    subdirectories.  For #1952.
+
+  * The per-GHC attributes of a nix-tools toolset
+    (`haskell-nix.nix-tools.ghc967` and the like) are removed.  They were
+    deprecated in August 2023 (#2010), when nix-tools started being built
+    with a single GHC; since then each one just returned the toolset it
+    belonged to and printed a warning.  Use the toolset
+    (`haskell-nix.nix-tools`) directly, or `nix-tools-set
+    { compiler-nix-name = ...; }` to build nix-tools with a particular GHC.
+
+  * A `source-repository-package` without a `--sha256` is now fetched with
+    its git submodules (and without applying `export-ignore`), as
+    `fetchgit` fetches it once a `--sha256` is added.  The `--sha256`
+    haskell.nix suggests is worked out from that fetch, so for a
+    repository with submodules the suggestion never matched, and the
+    package was missing the submodules' files.  The submodules now have
+    to be reachable when the project is evaluated.  For #1219.
+
+  * When `cabal.project` names a package location that does not exist, a
+    glob that matches nothing, or a directory with no `.cabal` file, the
+    plan-nix build now asks whether it is a new package that git does not
+    track yet: a flake or `cleanGit` source only has the files git
+    tracks.  This changes every project's plan-nix derivation, so plans
+    are made again once.  For #1047.
+
+  * The v1 builder now runs the hsc2hs a cabal project's plan chose for
+    a package that asks for one as a build tool (`build-tool-depends:
+    hsc2hs:hsc2hs`, or the legacy `build-tools: hsc2hs`), as cabal
+    v2-build does, instead of always the compiler's.  The exception is
+    haskell.nix's patched hsc2hs (`usePatchedHsc2hs`), which every plan is
+    offered and gets whenever its version suits: a native build still uses
+    the compiler's in its place, and a cross build uses it as before.  So a
+    project whose plan picks the patched hsc2hs is unchanged; one whose plan
+    picks another (its constraints, `usePatchedHsc2hs = false`, or its own
+    `active-repositories` without `haskell-nix-hsc2hs`) now builds that
+    hsc2hs and uses it, natively and cross (except a Windows cross build
+    and an hsc2hs older than 0.68.8, which has no `--via-asm`).  Stack
+    projects are unchanged.
+    For #1772.
+
+  * A local `build-type: Configure` package (in the project, or a
+    `source-repository-package`) whose source has `configure.ac` but no
+    generated `configure` script now gets one: haskell.nix runs
+    `autoreconf -fi` before configuring it, where it used to fail with
+    "configure script not found".  This is the new
+    `packages.<name>.package.autoreconf` option, which defaults to
+    whether the source needs it (Hackage sdists ship `configure`, so other
+    packages are unchanged).  Set it yourself where that cannot be worked
+    out at evaluation time, such as a `source-repository-package` with a
+    `--sha256`.  With `builderVersion = 2` it does not cover
+    `source-repository-package`s, which cabal builds from an sdist that
+    leaves out an unlisted `configure`.
+
+  * Stack projects take hashes from their `stack.yaml.lock`.  An archive
+    `extra-dep` without a `sha256` (or `# nix-sha256`, or `sha256map`
+    entry) is fetched with the `sha256` the lock records for its URL, and
+    a resolver given as a URL with the snapshot's `sha256` from the lock
+    when `resolverSha256` is not set.  So under pure evaluation (flakes,
+    Hydra) these no longer need a hash spelled out.  Git `extra-deps`
+    still do: their lock entries hold a pantry tree key, not a hash Nix
+    can check.  Also, with a resolver fetched by URL, `project.stack-nix`
+    is no longer regenerated whenever any file of the project changes.
+
+  * A `cabal.project` can use a local no-index repository (`repository`
+    with `url: file+noindex:///...`, a directory of package tarballs).
+    Pass the directory in with `inputMap`, keyed by the `url`; see
+    "Local no-index repositories" in the source repository hashes
+    tutorial.  It used to be treated as a Hackage-style repository
+    (`00-index.tar.gz ... does not exist`), or, without an `inputMap`
+    entry, cabal could not write its cache into the read-only `CABAL_DIR`
+    and the solver saw none of its packages.
+
+  * A `sha256map` entry now takes precedence over a `--sha256` comment in
+    `cabal.project`, for both `source-repository-package` and
+    `repository` stanzas.  A wrong hash in a `cabal.project` you cannot
+    edit (one shipped on Hackage, or another project's) can now be
+    corrected with `sha256map`; before, the comment always won.  For
+    #2305.
+
+## November 30, 2026
+
+  * `stack-to-nix` has a `--prune-cache` flag.  The cache file
+    (`.stack-to-nix.cache` by default) only ever grows, keeping the
+    entries of git and archive dependencies long gone from the
+    `stack.yaml`.  With `--prune-cache` it is rewritten to hold only the
+    entries this `stack.yaml` used, so give any other `stack.yaml`
+    sharing the cache file its own `--cache FILE`.  This needs the next
+    nix-tools release: haskell.nix uses the pinned prebuilt one.
+
+  * nix-tools' `plan-to-nix --full` and `stack-to-nix --full` (which
+    haskell.nix runs for local packages) no longer write each component's
+    `modules` list.  haskell.nix has not read it since the coverage report
+    stopped using it (#1484), and it made the generated Nix, and so a
+    materialized plan, change whenever a module was added or removed.  The
+    `modules` component option is still accepted, so Nix generated by an
+    older nix-tools evaluates as before.  This takes effect with the next
+    nix-tools (and nix-tools-sh) release: a project that materializes its
+    plan and sets `checkMaterialization = true` then has to update its
+    materialized files once.  For #696.
+
 ## November 26, 2026
 
   * `ghc914-sh`'s boot libraries now have ordinary hashed unit ids
@@ -49,6 +187,31 @@ that will impact users.
     once.  For #1388.
 
 ## November 24, 2026
+
+  * With `builderVersion = 2`, a cross-compiling `shellFor` (for
+    instance `crossPlatforms = p: [ p.ghcjs ]`) whose packages have a
+    custom `Setup.hs` now has its `cabal` compile that `Setup.hs` with the
+    build compiler (the same GHC version, for the build machine), as the
+    v2 slices already do.  The setup then runs on the build machine, and
+    its `setup-depends` come from the shell's cabal store.  The shell's
+    cabal used to compile it with the cross compiler, for the host: it
+    rebuilt every non-boot `setup-depends` from Hackage (or failed
+    offline), and only a ghcjs setup could run at all (under node).  The
+    `<target>-cabal` wrapper passes `--with-build-compiler`,
+    `--with-build-hc-pkg` and `--with-build-pkg-config` for this.  Shells
+    without a custom setup in their dependencies, native shells and
+    stable-haskell (`ghc914-sh`) shells are unchanged.  The v1 cross
+    `cabal` wrapper (`<target>-cabal`) also passes `--with-hc-pkg`,
+    without which cabal could not find the cross `ghc-pkg`.
+
+  * ghcjs compilers (mainline GHC, `crossSystem = ghcjs`) are now built
+    with alex 3.4.0.1 instead of 3.2.7.1.  The lexers alex 3.2.7.1
+    generates read past the start of a table, which the JavaScript
+    backend turns into `RangeError: Offset is outside the bounds of the
+    DataView`: a ghcjs program could not lex any `.cabal` file with
+    Cabal-syntax (a custom `Setup` compiled for ghcjs, as a v1 cross
+    shell's `cabal` does, always failed its `configure`).  Other
+    compilers are unchanged.
 
   * `shellFor` and `ghcWithPackages` (including on Stackage snapshots,
     `haskell-nix.snapshots."lts-…".ghcWithPackages`) no longer expose two
@@ -189,6 +352,22 @@ that will impact users.
     between haskell.nix's own modules (the plan data, settings copied from
     the project, the Hackage index) are marked internal and left off the
     page.
+
+  * `builderVersion = 2` shells now make cabal's cache directory for the
+    local `haskell-nix-hsc2hs` package repository that their
+    `cabal.project.local` names.  cabal does not make it itself, so in a
+    home that had not used it before, `cabal update` and `cabal build`
+    failed with `.../packages/haskell-nix-hsc2hs/hackage-security-lock:
+    openFile: does not exist`.
+
+  * Stack projects can use archive `extra-deps` (and custom snapshot
+    `packages`): `archive:` or the older `url:` entries (with `subdirs`,
+    pantry's `sha256` of the archive or a `# nix-sha256` of the unpacked
+    tree) and bare `http(s)` URLs.  They used to stop `stack-repos` with
+    `key "git" not found`, and a bare URL was taken for a local directory.
+    This needs the next nix-tools release: until haskell.nix pins it, the
+    pinned `stack-repos` and `stack-to-nix` still reject them.  See
+    "Archives" in the source repository hashes tutorial.
 
 ## November 20, 2026
 

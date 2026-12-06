@@ -258,10 +258,12 @@ let
     cabal-simple = callTest ./cabal-simple { inherit util; };
     optparse-completions = callTest ./optparse-completions {};
     cabal-files-filter = callTest ./cabal-files-filter {};
+    cabal-file-noindex = callTest ./cabal-file-noindex {};
     sdist = callTest ./sdist {};
     cabal-project-imports = callTest ./cabal-project-imports {};
     build-jobs = callTest ./build-jobs {};
     dummy-ghc-info = callTest ./dummy-ghc-info {};
+    ghc-small = callTest ./ghc-small {};
     dummy-ghc-pkg-dump = callTest ./dummy-ghc-pkg-dump {};
     check-datadir = callTest ./check-datadir {};
     build-tool-ghc-lib = callTest ./build-tool-ghc-lib {};
@@ -301,6 +303,8 @@ let
     stack-source-repo = callTest ./stack-source-repo {};
     stack-git-extra-deps-local = callTest ./stack-git-extra-deps-local {};
     stack-inputMap = callTest ./stack-inputMap { inherit testSrcRoot; };
+    stack-archive-extra-deps = callTest ./stack-archive-extra-deps {};
+    stack-lock-file = callTest ./stack-lock-file {};
     ghc-lib-reinstallable-cabal = callTest ./ghc-lib-reinstallable/cabal.nix {};
     ghc-lib-reinstallable-stack = callTest ./ghc-lib-reinstallable/stack.nix {};
     generated-light = callTest ./generated-light {};
@@ -318,6 +322,7 @@ let
     shell-for-extra-packages = callTest ./shell-for-extra-packages {};
     shell-for-reinstalled-boot-pkg = callTest ./shell-for-reinstalled-boot-pkg {};
     cabal-22 = callTest ./cabal-22 { inherit util; };
+    autoreconf = callTest ./autoreconf {};
     coverage = callTest ./coverage {};
     coverage-flake = callTest ./coverage-flake {};
     flake-parts = callTest ./flake-parts {};
@@ -325,6 +330,7 @@ let
     coverage-no-libs = callTest ./coverage-no-libs {};
     v2-slice-sharing = callTest ./v2-slice-sharing {};
     hsc2hs-patched = callTest ./hsc2hs-patched {};
+    hsc2hs-plan-version = callTest ./hsc2hs-plan-version {};
     snapshots = callTest ./snapshots {};
     sublib-docs = callTest ./sublib-docs { inherit util; };
     githash = callTest ./githash { inherit compiler-nix-name evalPackages; };
@@ -380,6 +386,7 @@ let
     gi-gtk = callTest ./gi-gtk { inherit util; };
     literate-haskell = callTest ./literate-haskell {};
     backpack = callTest ./backpack {};
+    confluence = callTest ./confluence {};
     unit = unitTests;
   };
 
