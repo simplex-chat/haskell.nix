@@ -8,6 +8,12 @@
      bool ringBell;
  
      Time    idleGCDelayTime;    /* units: TIME_RESOLUTION */
+@@ -387,3 +388,5 @@
+ */
+ extern int      rts_argc;  /* ditto */
+ extern char   **rts_argv;
++
++bool rtsSupportsKeepCAFs(void);
 --- a/rts/RtsFlags.c
 +++ b/rts/RtsFlags.c
 @@ -173,6 +173,7 @@
@@ -18,7 +24,19 @@
      RtsFlags.GcFlags.idleGCDelayTime    = USToTime(300000); // 300ms
      RtsFlags.GcFlags.interIdleGCWait    = 0;
  #if defined(THREADED_RTS)
-@@ -324,6 +325,9 @@
+@@ -302,6 +303,11 @@
+     RtsFlags.HpcFlags.writeTixFile       = true;
+ }
+ 
++bool rtsSupportsKeepCAFs(void)
++{
++    return true;
++}
++
+ static const char *
+ usage_text[] = {
+ "",
+@@ -324,6 +330,9 @@
  "            manage the oldest generation.",
  "  --copying-gc",
  "            Selects the copying garbage collector to manage all generations.",
@@ -28,7 +46,7 @@
  "",
  "  -K<size>  Sets the maximum stack size (default: 80% of the heap)",
  "            e.g.: -K32k -K512k -K8M",
-@@ -1069,6 +1073,11 @@
+@@ -1069,6 +1078,11 @@
                        OPTION_SAFE;
                        RtsFlags.GcFlags.useNonmoving = true;
                    }
