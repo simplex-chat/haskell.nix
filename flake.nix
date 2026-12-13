@@ -400,6 +400,10 @@
             { nix-tools = nix-tools-hydraJobs.${system} or { };
               nix-tools-sh = nix-tools-sh-hydraJobs.${system} or { };
             }
+          # The devx shells (./devx), which .github/workflows/devx.yml
+          # publishes once Hydra has built them.
+          // lib.optionalAttrs (ifdLevel > 2 && self.devx ? ${system})
+            { devx = self.devx.${system}.hydraJobs; }
           # Fail CI if a compiler enters/leaves the matrix without the README
           # CI-status table's generator being updated to match.  Only needs to
           # run on one system (the compiler dimension is system-independent).
@@ -411,7 +415,16 @@
                 scriptFile = ./scripts/update-ci-status.sh;
               };
             }
-        );
+        )
+        # The devx shells of systems with no other jobs (aarch64-linux).
+        // lib.optionalAttrs (ifdLevel > 2 && !runningHydraEvalTest) (lib.genAttrs
+          (lib.filter (system: !builtins.elem system systems) (import ./devx/config.nix).systems)
+          (system: { devx = self.devx.${system}.hydraJobs; }));
+
+        # Layered dev shells for CI (see ./devx/default.nix), e.g.
+        #   nix develop .#devx.x86_64-linux.shells.ghc912-iog
+        devx = lib.genAttrs (import ./devx/config.nix).systems (system:
+          import ./devx { haskellNix = self; inherit system evalSystem; });
 
         devShells = forEachSystemPkgs (pkgs:
           let
@@ -419,16 +432,19 @@
               pkgs.mkShell {
                 buildInputs = [
                   pkgs.nixVersions.latest
-                  pkgs.haskell-nix.cabal-install.${compiler-nix-name}
+                  # One cabal-install (built with the default compiler) works
+                  # with every GHC: cabal-install's plan for the newer ones
+                  # does not solve.
+                  pkgs.haskell-nix.cabal-install.${defaultCompiler}
                   pkgs.haskell-nix.compiler.${compiler-nix-name}
                 ];
               };
-            shells = lib.genAttrs (
-              # Exclude compilers that are too old to be supported.  Those
-              # attributes throw (see `traceWarnOld` in overlays/bootstrap.nix),
-              # which would break `nix flake check`.
-              lib.filter (n: (builtins.tryEval pkgs.haskell-nix.compiler.${n}.version).success)
-                (lib.attrNames pkgs.haskell-nix.compiler))
+            # The compilers CI tests (the GHCs older than those no longer
+            # evaluate with current nixpkgs, and with an error `tryEval`
+            # cannot catch, which broke every `nix develop` of this flake).
+            shells = lib.genAttrs
+              (map pkgs.haskell-nix.resolve-compiler-name
+                [ "ghc96" "ghc98" "ghc910" "ghc912" "ghc914" "ghc914llvm" "ghc914-sh" ])
               mkHaskellNixShell;
           in
           shells // { default = shells.${defaultCompiler}; });

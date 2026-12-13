@@ -379,6 +379,13 @@ in {
                 ++ onAndroid (from      "9.6"            ./patches/ghc/ghc-9.6-COMPAT_R_ARM_PREL31.patch)
                 ++ onAndroid (from      "9.10"           ./patches/ghc/ghc-9.10-ignore-libc.patch)
                 ++ onAndroid (onAarch32 (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-bytestring-is-valid-utf8-unaligned.patch))
+                # Every compiler since 9.8 passes libraries to the linker in
+                # package-database order, which differs between machines
+                # (GHC #26838, fixed after 9.14).  Backported to 9.14 on
+                # Android only for now: that is where it was seen
+                # (unreproducible .so files), and these compilers rebuild for
+                # the patches above anyway.  9.10 and 9.12 have the same code
+                # and are left for a change covering every platform.
                 ++ onAndroid (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-deterministic-preload-units.patch)
                 ++ onDarwin (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-rts-keep-cafs.patch)
                 # unbreak modern clang with proper _atomic declarations.
@@ -396,6 +403,18 @@ in {
                 ++ onGhcjs (fromUntil   "9.12"   "9.15"  ./patches/ghc/ghc-9.12-js-ar-darwin-ranlib-padding.patch)
 
                 ++ onGhcjs (fromUntil   "9.6.7" "9.7"    ./patches/ghc/ghc-9.6-js-support-this-unit-id-10819.patch)
+                # The JS interpreter (Template Haskell) stores each link's plan
+                # with lazy unions that keep every link's block info -- for every
+                # module of every package in scope -- alive for the session.
+                ++ onGhcjs (fromUntil   "9.14"  "9.15"   ./patches/ghc/ghc-9.14-js-th-link-state-leak.patch)
+                # The JS linker kept every archive of every package in scope in
+                # its archive cache for the whole link, though it only needs their
+                # block info and lib.js parts (2.3 GB live at once for leksah).
+                ++ onGhcjs (fromUntil   "9.14"  "9.15"   ./patches/ghc/ghc-9.14-js-linker-archive-memory.patch)
+                # Template Haskell links read the archives of every package in
+                # scope, though a splice reaches only a few: read a package (and
+                # its dependencies) when the link first reaches one of its modules.
+                ++ onGhcjs (fromUntil   "9.14"  "9.15"   ./patches/ghc/ghc-9.14-js-th-link-units-on-demand.patch)
 
                 ++ onWasm (fromUntil    "9.12"  "9.12.3" ./patches/ghc/ghc-9.12-wasm-shared-libs.patch)
                 ++ onWasm (fromUntil    "9.12"  "9.12.3" ./patches/ghc/ghc-9.12-wasm-keep-cafs.patch)
