@@ -387,6 +387,7 @@ in {
                 # the patches above anyway.  9.10 and 9.12 have the same code
                 # and are left for a change covering every platform.
                 ++ onAndroid (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-deterministic-preload-units.patch)
+                ++ onDarwin (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-rts-keep-cafs.patch)
                 # unbreak modern clang with proper _atomic declarations.
                 ++ onAndroid (fromUntil "9.6"  "9.6.5"   ./patches/ghc/7db8c9927fae3369fc4ecff68f80c4cb32eea757.patch)
 
