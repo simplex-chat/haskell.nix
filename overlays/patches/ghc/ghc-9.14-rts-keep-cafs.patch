@@ -1,0 +1,84 @@
+--- a/rts/include/rts/Flags.h
++++ b/rts/include/rts/Flags.h
+@@ -63,6 +63,7 @@
+ 
+     bool sweep;                 /* use "mostly mark-sweep" instead of copying
+                                  * for the oldest generation */
++    bool keepCAFs;
+     bool ringBell;
+ 
+     Time    idleGCDelayTime;    /* units: TIME_RESOLUTION */
+@@ -387,3 +388,5 @@
+ */
+ extern int      rts_argc;  /* ditto */
+ extern char   **rts_argv;
++
++bool rtsSupportsKeepCAFs(void);
+--- a/rts/RtsFlags.c
++++ b/rts/RtsFlags.c
+@@ -173,6 +173,7 @@
+     RtsFlags.GcFlags.compact            = false;
+     RtsFlags.GcFlags.compactThreshold   = 30.0;
+     RtsFlags.GcFlags.sweep              = false;
++    RtsFlags.GcFlags.keepCAFs           = false;
+     RtsFlags.GcFlags.idleGCDelayTime    = USToTime(300000); // 300ms
+     RtsFlags.GcFlags.interIdleGCWait    = 0;
+ #if defined(THREADED_RTS)
+@@ -302,6 +303,11 @@
+     RtsFlags.HpcFlags.writeTixFile       = true;
+ }
+ 
++bool rtsSupportsKeepCAFs(void)
++{
++    return true;
++}
++
+ static const char *
+ usage_text[] = {
+ "",
+@@ -324,6 +330,9 @@
+ "            manage the oldest generation.",
+ "  --copying-gc",
+ "            Selects the copying garbage collector to manage all generations.",
++"  --keep-cafs",
++"            Retains all CAFs, so that major collections do not traverse",
++"            or write static objects.",
+ "",
+ "  -K<size>  Sets the maximum stack size (default: 80% of the heap)",
+ "            e.g.: -K32k -K512k -K8M",
+@@ -1069,6 +1078,11 @@
+                       OPTION_SAFE;
+                       RtsFlags.GcFlags.useNonmoving = true;
+                   }
++                  else if (strequal("keep-cafs",
++                               &rts_argv[arg][2])) {
++                      OPTION_UNSAFE;
++                      RtsFlags.GcFlags.keepCAFs = true;
++                  }
+                   else if (!strncmp("nonmoving-dense-allocator-count=",
+                                &rts_argv[arg][2], 32)) {
+                       OPTION_SAFE;
+--- a/rts/sm/Evac.c
++++ b/rts/sm/Evac.c
+@@ -701,7 +701,7 @@
+   ASSERTM(LOOKS_LIKE_CLOSURE_PTR(q), "invalid closure, info=%p", q->header.info);
+ 
+   if (!HEAP_ALLOCED_GC(q)) {
+-      if (!major_gc) return;
++      if (!major_gc || RtsFlags.GcFlags.keepCAFs) return;
+ 
+       // See Note [Object unloading] in CheckUnload.c
+       if (RTS_UNLIKELY(unload_mark_needed)) {
+--- a/rts/sm/Storage.c
++++ b/rts/sm/Storage.c
+@@ -242,6 +242,10 @@
+   debug_caf_list = (StgIndStatic*)END_OF_CAF_LIST;
+   revertible_caf_list = (StgIndStatic*)END_OF_CAF_LIST;
+ 
++  if (RtsFlags.GcFlags.keepCAFs) {
++      keepCAFs = true;
++  }
++
+   if (RtsFlags.GcFlags.largeAllocLim > 0) {
+       large_alloc_lim = RtsFlags.GcFlags.largeAllocLim * BLOCK_SIZE_W;
+   } else {
