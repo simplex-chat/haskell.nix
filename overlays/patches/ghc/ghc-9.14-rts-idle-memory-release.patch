@@ -1,0 +1,249 @@
+diff --git a/rts/Schedule.c b/rts/Schedule.c
+index 65f7259..e985901 100644
+--- a/rts/Schedule.c
++++ b/rts/Schedule.c
+@@ -90,6 +90,12 @@ bool heap_overflow = false;
+  */
+ StgWord recent_activity = ACTIVITY_YES;
+ 
++static enum {
++    IDLE_DISCARD_ARMED,
++    IDLE_DISCARD_REQUESTED,
++    IDLE_DISCARD_DONE
++} idle_discard = IDLE_DISCARD_DONE;
++
+ /* if this flag is set as well, give up execution
+  * LOCK: none (changes monotonically)
+  */
+@@ -1960,6 +1966,12 @@ delete_threads_and_gc:
+ #if !defined(PROFILING)
+             stopTimer();
+ #endif
++            if (RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_REQUESTED) {
++                discardUnusedMemory();
++                RELAXED_STORE(&idle_discard, IDLE_DISCARD_DONE);
++            } else {
++                RELAXED_STORE(&idle_discard, IDLE_DISCARD_ARMED);
++            }
+             break;
+         }
+         // fall through...
+@@ -2958,6 +2970,18 @@ void wakeUpRts(void)
+ }
+ #endif
+ 
++void requestIdleDiscard(void)
++{
++#if defined(THREADED_RTS)
++    if (RtsFlags.GcFlags.doIdleGC && RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_ARMED
++        && cas(&recent_activity, ACTIVITY_DONE_GC, ACTIVITY_INACTIVE) == ACTIVITY_DONE_GC) {
++        RELAXED_STORE(&idle_discard, IDLE_DISCARD_REQUESTED);
++        startTimer();
++        wakeUpRts();
++    }
++#endif
++}
++
+ /* -----------------------------------------------------------------------------
+    Deleting threads
+ 
+diff --git a/rts/Schedule.h b/rts/Schedule.h
+index e4f17af..9bab3c8 100644
+--- a/rts/Schedule.h
++++ b/rts/Schedule.h
+@@ -43,6 +43,10 @@ void scheduleThreadOn(Capability *cap, StgWord cpu, StgTSO *tso);
+ void wakeUpRts(void);
+ #endif
+ 
++#define IDLE_DISCARD_DELAY SecondsToTime(5)
++
++void requestIdleDiscard(void);
++
+ /* raiseExceptionHelper */
+ StgWord raiseExceptionHelper (StgRegTable *reg, StgTSO *tso, StgClosure *exception);
+ 
+diff --git a/rts/posix/OSMem.c b/rts/posix/OSMem.c
+index 9bc6c59..f603cc5 100644
+--- a/rts/posix/OSMem.c
++++ b/rts/posix/OSMem.c
+@@ -391,6 +391,23 @@ void osReleaseFreeMemory(void) {
+     /* Nothing to do on POSIX */
+ }
+ 
++#if defined(MADV_FREE_REUSABLE)
++# define DISCARD_ADVICE MADV_FREE_REUSABLE
++#elif defined(linux_HOST_OS) || defined(linux_android_HOST_OS)
++# define DISCARD_ADVICE MADV_DONTNEED
++#endif
++
++void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++{
++#if defined(DISCARD_ADVICE)
++    W_ start = roundUpToPage((W_)at);
++    W_ end = roundDownToPage((W_)at + size);
++    if (start < end && madvise((void *)start, end - start, DISCARD_ADVICE) < 0) {
++        sysErrorBelch("unable to discard memory");
++    }
++#endif
++}
++
+ void osFreeAllMBlocks(void)
+ {
+     void *mblock;
+diff --git a/rts/posix/ticker/Pthread.c b/rts/posix/ticker/Pthread.c
+index bd434e6..9eb2fd7 100644
+--- a/rts/posix/ticker/Pthread.c
++++ b/rts/posix/ticker/Pthread.c
+@@ -101,12 +101,16 @@ static void *itimer_thread_func(void *_handle_tick)
+         // first try a cheap test
+         TSAN_ANNOTATE_BENIGN_RACE(&stopped, "itimer_thread_func");
+         if (RELAXED_LOAD(&stopped)) {
++            bool idle = false;
+             OS_ACQUIRE_LOCK(&mutex);
+             // should we really stop?
+             if (stopped) {
+-                waitCondition(&start_cond, &mutex);
++                idle = !timedWaitCondition(&start_cond, &mutex, IDLE_DISCARD_DELAY);
+             }
+             OS_RELEASE_LOCK(&mutex);
++            if (idle) {
++                requestIdleDiscard();
++            }
+         } else {
+             handle_tick(0);
+         }
+diff --git a/rts/posix/ticker/TimerFd.c b/rts/posix/ticker/TimerFd.c
+index 6281abf..6ae2a16 100644
+--- a/rts/posix/ticker/TimerFd.c
++++ b/rts/posix/ticker/TimerFd.c
+@@ -146,12 +146,16 @@ static void *itimer_thread_func(void *_handle_tick)
+         // first try a cheap test
+         TSAN_ANNOTATE_BENIGN_RACE(&stopped, "itimer_thread_func");
+         if (RELAXED_LOAD(&stopped)) {
++            bool idle = false;
+             OS_ACQUIRE_LOCK(&mutex);
+             // should we really stop?
+             if (stopped) {
+-                waitCondition(&start_cond, &mutex);
++                idle = !timedWaitCondition(&start_cond, &mutex, IDLE_DISCARD_DELAY);
+             }
+             OS_RELEASE_LOCK(&mutex);
++            if (idle) {
++                requestIdleDiscard();
++            }
+         } else {
+             handle_tick(0);
+         }
+diff --git a/rts/sm/BlockAlloc.c b/rts/sm/BlockAlloc.c
+index f5c2124..0aeed2e 100644
+--- a/rts/sm/BlockAlloc.c
++++ b/rts/sm/BlockAlloc.c
+@@ -1446,3 +1446,13 @@ void clear_free_list(void) {
+         }
+     }
+ }
++
++void discard_free_list(void) {
++    for (uint32_t node = 0; node < n_numa_nodes; ++node) {
++        for (int ln = 0; ln < NUM_FREE_LISTS; ++ln) {
++            for (bdescr *bd = free_list[node][ln]; bd != NULL; bd = bd->link) {
++                osDiscardMemory(bd->start, (W_)bd->blocks * BLOCK_SIZE);
++            }
++        }
++    }
++}
+diff --git a/rts/sm/BlockAlloc.h b/rts/sm/BlockAlloc.h
+index 5adde6c..a7f9dfe 100644
+--- a/rts/sm/BlockAlloc.h
++++ b/rts/sm/BlockAlloc.h
+@@ -33,5 +33,6 @@ extern W_ n_alloc_blocks;   // currently allocated blocks
+ extern W_ hw_alloc_blocks;  // high-water allocated blocks
+ 
+ RTS_PRIVATE void clear_free_list(void);
++RTS_PRIVATE void discard_free_list(void);
+ 
+ #include "EndPrivate.h"
+diff --git a/rts/sm/OSMem.h b/rts/sm/OSMem.h
+index 6ccbc6d..8a78d03 100644
+--- a/rts/sm/OSMem.h
++++ b/rts/sm/OSMem.h
+@@ -14,6 +14,7 @@ void osMemInit(void);
+ void *osGetMBlocks(uint32_t n);
+ void osFreeMBlocks(void *addr, uint32_t n);
+ void osReleaseFreeMemory(void);
++void osDiscardMemory(void *at, W_ size);
+ void osFreeAllMBlocks(void);
+ size_t getPageSize (void);
+ StgWord64 getPhysicalMemorySize (void);
+diff --git a/rts/sm/Storage.c b/rts/sm/Storage.c
+index b4fb7a4..2a518b1 100644
+--- a/rts/sm/Storage.c
++++ b/rts/sm/Storage.c
+@@ -1996,3 +1996,24 @@ void rts_clearMemory(void) {
+ 
+     RELEASE_SM_LOCK;
+ }
++
++void discardUnusedMemory(void) {
++    ACQUIRE_SM_LOCK;
++
++    discard_free_list();
++
++    for (uint32_t i = 0; i < getNumCapabilities(); i++) {
++        bdescr *bd = getCapability(i)->r.rCurrentNursery->link;
++        while (bd != NULL) {
++            StgPtr start = bd->start;
++            StgPtr end = start;
++            for (; bd != NULL && bd->start == end; bd = bd->link) {
++                end += bd->blocks * BLOCK_SIZE_W;
++            }
++            osDiscardMemory(start, (W_)end - (W_)start);
++            IF_DEBUG(zero_on_gc, memset(start, 0xaa, (W_)end - (W_)start));
++        }
++    }
++
++    RELEASE_SM_LOCK;
++}
+diff --git a/rts/sm/Storage.h b/rts/sm/Storage.h
+index fdd1a59..7a85d60 100644
+--- a/rts/sm/Storage.h
++++ b/rts/sm/Storage.h
+@@ -130,6 +130,8 @@ extern bdescr *exec_block;
+ 
+ void move_STACK (StgStack *src, StgStack *dest);
+ 
++void discardUnusedMemory (void);
++
+ /* -----------------------------------------------------------------------------
+    Note [STATIC_LINK fields]
+    ~~~~~~~~~~~~~~~~~~~~~~~~~
+diff --git a/rts/wasm/OSMem.c b/rts/wasm/OSMem.c
+index d01b336..2f9d003 100644
+--- a/rts/wasm/OSMem.c
++++ b/rts/wasm/OSMem.c
+@@ -68,6 +68,10 @@ void osBindMBlocksToNode(
+ {
+ }
+ 
++void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++{
++}
++
+ StgWord64 getPhysicalMemorySize (void)
+ {
+     return 1ULL << 32;
+diff --git a/rts/win32/OSMem.c b/rts/win32/OSMem.c
+index 6cccc4d..819fa3d 100644
+--- a/rts/win32/OSMem.c
++++ b/rts/win32/OSMem.c
+@@ -360,6 +360,10 @@ void osReleaseFreeMemory(void)
+     free_blocks = head_fb.next;
+ }
+ 
++void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++{
++}
++
+ void
+ osFreeAllMBlocks(void)
+ {
