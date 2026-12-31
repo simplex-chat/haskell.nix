@@ -1,23 +1,3 @@
-diff --git a/compiler/GHC/Cmm/GenericOpt.hs b/compiler/GHC/Cmm/GenericOpt.hs
-index 4abdce9..8c196ef 100644
---- a/compiler/GHC/Cmm/GenericOpt.hs
-+++ b/compiler/GHC/Cmm/GenericOpt.hs
-@@ -192,6 +192,15 @@ cmmExprNative referenceKind expr = do
-                     (CmmLit $ CmmInt (fromIntegral off) (wordWidth platform))
-                   ]
- 
-+        CmmReg (CmmGlobal (GlobalRegUse GCEnter1 _))
-+          | arch == ArchAArch64
-+          -> cmmExprNative referenceKind $
-+             CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_enter_1")))
-+        CmmReg (CmmGlobal (GlobalRegUse GCFun _))
-+          | arch == ArchAArch64
-+          -> cmmExprNative referenceKind $
-+             CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_fun")))
-+
-         -- On powerpc (non-PIC), it's easier to jump directly to a label than
-         -- to use the register table, so we replace these registers
-         -- with the corresponding labels:
 diff --git a/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs b/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
 index b52e6e3..f194e49 100644
 --- a/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
@@ -76,3 +56,29 @@ index 311acc7..c7379be 100644
           pgmError $ "GHC.CmmToAsm.AArch64.Ppr.check_off : " ++ show off ++ " is out of 12 bit"
  
         -- Some instructions encode subword ops via b/h suffix on the instruction.
+diff --git a/compiler/GHC/StgToCmm/CgUtils.hs b/compiler/GHC/StgToCmm/CgUtils.hs
+index cf598ed..294fd6d 100644
+--- a/compiler/GHC/StgToCmm/CgUtils.hs
++++ b/compiler/GHC/StgToCmm/CgUtils.hs
+@@ -28,6 +28,8 @@ import GHC.Cmm.Dataflow.Block
+ import GHC.Cmm.Dataflow.Graph
+ import GHC.Cmm.Utils
+ import GHC.Cmm.CLabel
++import GHC.Data.FastString (fsLit)
++import GHC.Unit.Types (rtsUnitId)
+ import GHC.Utils.Panic
+ import GHC.Cmm.Dataflow.Label
+ 
+@@ -177,6 +179,12 @@ fixStgRegStmt platform stmt = fixAssign $ mapExpDeep fixExpr stmt
+     fixExpr expr = case expr of
+         -- MachSp isn't an STG; it's merely here for tracking unwind information
+         CmmReg (CmmGlobal (GlobalRegUse MachSp _)) -> expr
++        CmmReg (CmmGlobal (GlobalRegUse GCEnter1 _))
++          | platformArch platform == ArchAArch64
++          -> CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_enter_1")))
++        CmmReg (CmmGlobal (GlobalRegUse GCFun _))
++          | platformArch platform == ArchAArch64
++          -> CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_fun")))
+         CmmReg (CmmGlobal reg_use) ->
+             -- Replace register leaves with appropriate StixTrees for
+             -- the given target.  MagicIds which map to a reg on this
