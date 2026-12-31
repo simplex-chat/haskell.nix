@@ -1,0 +1,78 @@
+diff --git a/compiler/GHC/Cmm/GenericOpt.hs b/compiler/GHC/Cmm/GenericOpt.hs
+index 4abdce9..8c196ef 100644
+--- a/compiler/GHC/Cmm/GenericOpt.hs
++++ b/compiler/GHC/Cmm/GenericOpt.hs
+@@ -192,6 +192,15 @@ cmmExprNative referenceKind expr = do
+                     (CmmLit $ CmmInt (fromIntegral off) (wordWidth platform))
+                   ]
+ 
++        CmmReg (CmmGlobal (GlobalRegUse GCEnter1 _))
++          | arch == ArchAArch64
++          -> cmmExprNative referenceKind $
++             CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_enter_1")))
++        CmmReg (CmmGlobal (GlobalRegUse GCFun _))
++          | arch == ArchAArch64
++          -> cmmExprNative referenceKind $
++             CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_fun")))
++
+         -- On powerpc (non-PIC), it's easier to jump directly to a label than
+         -- to use the register table, so we replace these registers
+         -- with the corresponding labels:
+diff --git a/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs b/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
+index b52e6e3..f194e49 100644
+--- a/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
++++ b/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
+@@ -1638,10 +1638,15 @@ genCondJump bid expr = do
+                         else someReg reg
+ 
+                 (reg_x, _format_x, code_x) <- extend =<< getRegister x
+-                (reg_y, _format_y, code_y) <- extend =<< getRegister y
++                (y', code_y) <- case y of
++                  CmmLit (CmmInt n _)
++                    | n >= 0, n < 4096, n < 2 ^ (widthInBits w - 1)
++                    -> return (OpImm (ImmInteger n), nilOL)
++                  _ -> do
++                    (reg_y, _format_y, code_y) <- extend =<< getRegister y
++                    return (OpReg w reg_y, code_y)
+ 
+                 let x' = OpReg w reg_x
+-                    y' = OpReg w reg_y
+ 
+                 return $ concatOL [code_x, code_y,
+                                    toOL [CMP x' y', (annExpr expr (BCOND cmp (TBlock bid)))]]
+diff --git a/compiler/GHC/CmmToAsm/AArch64/Ppr.hs b/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
+index 311acc7..c7379be 100644
+--- a/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
++++ b/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
+@@ -78,6 +78,8 @@ pprLabel platform lbl =
+ 
+ -- | Print appropriate alignment for the given section type.
+ pprAlignForSection :: IsDoc doc => Platform -> SectionType -> doc
++pprAlignForSection _platform Text
++    = line (text "\t.balign 4")
+ pprAlignForSection _platform _seg
+     -- .balign is stable, whereas .align is platform dependent.
+     = line (text "\t.balign 8") --  always 8
+@@ -494,6 +496,11 @@ pprInstr platform instr = case instr of
+         op_ldr o1 (ldr') $$
+         op_add o1 (check_off off)
+ 
++  LDR _f o1 (OpImm (ImmIndex lbl off)) | OSLinux <- platformOS platform ->
++    let (adrp', add') = op_adrp_reloc_local $ pprAsmLabel platform lbl <> char '+' <> check_off' off in
++    op_adrp o1 (adrp') $$
++    op_add o1 (add')
++
+   LDR _f o1 (OpImm (ImmIndex lbl off)) ->
+     let (adrp', add') = op_adrp_reloc_local $ pprAsmLabel platform lbl in
+     op_adrp o1 (adrp') $$
+@@ -563,7 +570,9 @@ pprInstr platform instr = case instr of
+           OSMinGW32 -> (asm_lbl, text ":lo12:" <> asm_lbl)
+           os' -> pgmError $ "GHC.CmmToAsm.AArch64.Ppr.op_adrp_reloc_local : " ++ show os' ++ " is unsuppported by relocations"
+ 
+-       check_off off = if off >= 0 && off <= 4095 then char '#' <> int off else
++       check_off off = char '#' <> check_off' off
++
++       check_off' off = if off >= 0 && off <= 4095 then int off else
+          pgmError $ "GHC.CmmToAsm.AArch64.Ppr.check_off : " ++ show off ++ " is out of 12 bit"
+ 
+        -- Some instructions encode subword ops via b/h suffix on the instruction.
