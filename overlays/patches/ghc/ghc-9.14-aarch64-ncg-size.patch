@@ -1,0 +1,74 @@
+diff --git a/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs b/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
+index b52e6e3..f194e49 100644
+--- a/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
++++ b/compiler/GHC/CmmToAsm/AArch64/CodeGen.hs
+@@ -1638,10 +1638,15 @@ genCondJump bid expr = do
+                         else someReg reg
+ 
+                 (reg_x, _format_x, code_x) <- extend =<< getRegister x
+-                (reg_y, _format_y, code_y) <- extend =<< getRegister y
++                (y', code_y) <- case y of
++                  CmmLit (CmmInt n _)
++                    | n >= 0, n < 4096, n < 2 ^ (widthInBits w - 1)
++                    -> return (OpImm (ImmInteger n), nilOL)
++                  _ -> do
++                    (reg_y, _format_y, code_y) <- extend =<< getRegister y
++                    return (OpReg w reg_y, code_y)
+ 
+                 let x' = OpReg w reg_x
+-                    y' = OpReg w reg_y
+ 
+                 return $ concatOL [code_x, code_y,
+                                    toOL [CMP x' y', (annExpr expr (BCOND cmp (TBlock bid)))]]
+diff --git a/compiler/GHC/CmmToAsm/AArch64/Ppr.hs b/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
+--- a/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
++++ b/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
+@@ -494,6 +494,11 @@ pprInstr platform instr = case instr of
+         op_ldr o1 (ldr') $$
+         op_add o1 (check_off off)
+ 
++  LDR _f o1 (OpImm (ImmIndex lbl off)) | OSLinux <- platformOS platform ->
++    let (adrp', add') = op_adrp_reloc_local $ pprAsmLabel platform lbl <> char '+' <> check_off' off in
++    op_adrp o1 (adrp') $$
++    op_add o1 (add')
++
+   LDR _f o1 (OpImm (ImmIndex lbl off)) ->
+     let (adrp', add') = op_adrp_reloc_local $ pprAsmLabel platform lbl in
+     op_adrp o1 (adrp') $$
+@@ -563,7 +568,9 @@ pprInstr platform instr = case instr of
+           OSMinGW32 -> (asm_lbl, text ":lo12:" <> asm_lbl)
+           os' -> pgmError $ "GHC.CmmToAsm.AArch64.Ppr.op_adrp_reloc_local : " ++ show os' ++ " is unsuppported by relocations"
+ 
+-       check_off off = if off >= 0 && off <= 4095 then char '#' <> int off else
++       check_off off = char '#' <> check_off' off
++
++       check_off' off = if off >= 0 && off <= 4095 then int off else
+          pgmError $ "GHC.CmmToAsm.AArch64.Ppr.check_off : " ++ show off ++ " is out of 12 bit"
+ 
+        -- Some instructions encode subword ops via b/h suffix on the instruction.
+diff --git a/compiler/GHC/StgToCmm/CgUtils.hs b/compiler/GHC/StgToCmm/CgUtils.hs
+index cf598ed..294fd6d 100644
+--- a/compiler/GHC/StgToCmm/CgUtils.hs
++++ b/compiler/GHC/StgToCmm/CgUtils.hs
+@@ -28,6 +28,8 @@ import GHC.Cmm.Dataflow.Block
+ import GHC.Cmm.Dataflow.Graph
+ import GHC.Cmm.Utils
+ import GHC.Cmm.CLabel
++import GHC.Data.FastString (fsLit)
++import GHC.Unit.Types (rtsUnitId)
+ import GHC.Utils.Panic
+ import GHC.Cmm.Dataflow.Label
+ 
+@@ -177,6 +179,12 @@ fixStgRegStmt platform stmt = fixAssign $ mapExpDeep fixExpr stmt
+     fixExpr expr = case expr of
+         -- MachSp isn't an STG; it's merely here for tracking unwind information
+         CmmReg (CmmGlobal (GlobalRegUse MachSp _)) -> expr
++        CmmReg (CmmGlobal (GlobalRegUse GCEnter1 _))
++          | platformArch platform == ArchAArch64
++          -> CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_enter_1")))
++        CmmReg (CmmGlobal (GlobalRegUse GCFun _))
++          | platformArch platform == ArchAArch64
++          -> CmmLit (CmmLabel (mkCmmCodeLabel rtsUnitId (fsLit "__stg_gc_fun")))
+         CmmReg (CmmGlobal reg_use) ->
+             -- Replace register leaves with appropriate StixTrees for
+             -- the given target.  MagicIds which map to a reg on this
