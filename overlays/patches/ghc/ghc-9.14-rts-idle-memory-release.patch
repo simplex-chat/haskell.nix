@@ -185,10 +185,10 @@ index 6369992..085a590 100644
  #define BF_FLAG_MAX  (1 << 15)
  
 diff --git a/rts/posix/OSMem.c b/rts/posix/OSMem.c
-index 9bc6c59..884c720 100644
+index 9bc6c59..95bfd9b 100644
 --- a/rts/posix/OSMem.c
 +++ b/rts/posix/OSMem.c
-@@ -391,6 +391,41 @@ void osReleaseFreeMemory(void) {
+@@ -391,6 +391,40 @@ void osReleaseFreeMemory(void) {
      /* Nothing to do on POSIX */
  }
  
@@ -208,7 +208,6 @@ index 9bc6c59..884c720 100644
 +    }
 +    if (madvise((void *)start, end - start, DISCARD_ADVICE) != 0) {
 +        sysErrorBelch("unable to discard memory");
-+        return false;
 +    }
 +    return true;
 +#else
@@ -230,7 +229,7 @@ index 9bc6c59..884c720 100644
  void osFreeAllMBlocks(void)
  {
      void *mblock;
-@@ -657,6 +692,11 @@ void osCommitMemory(void *at, W_ size)
+@@ -657,6 +691,11 @@ void osCommitMemory(void *at, W_ size)
          errorBelch("Exiting. The system might be out of memory.");
          stg_exit(EXIT_FAILURE);
      }
