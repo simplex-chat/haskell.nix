@@ -1,15 +1,15 @@
 diff --git a/rts/RtsFlags.c b/rts/RtsFlags.c
-index c9f90c9..72763d1 100644
+index c9f90c9..d45dc2b 100644
 --- a/rts/RtsFlags.c
 +++ b/rts/RtsFlags.c
-@@ -166,6 +166,7 @@ void initRtsFlagsDefaults(void)
-     RtsFlags.GcFlags.pcFreeHeap         = 3;    /* 3% */
-     RtsFlags.GcFlags.oldGenFactor       = 2;
-     RtsFlags.GcFlags.returnDecayFactor  = 4;
-+    RtsFlags.GcFlags.returnUnusedMemoryDelay = -1;
-     RtsFlags.GcFlags.useNonmoving       = false;
-     RtsFlags.GcFlags.nonmovingDenseAllocatorCount = 16;
-     RtsFlags.GcFlags.generations        = 2;
+@@ -302,6 +302,7 @@ void initRtsFlagsDefaults(void)
+ #endif
+     RtsFlags.HpcFlags.readTixFile        = HPC_YES_IMPLICIT;
+     RtsFlags.HpcFlags.writeTixFile       = true;
++    RtsFlags.returnUnusedMemoryDelay     = -1;
+ }
+ 
+ static const char *
 @@ -345,6 +346,11 @@ usage_text[] = {
  "            memory controlled by this factor (higher is slower). Setting the factor",
  "            to 0 means memory is not returned.",
@@ -34,14 +34,14 @@ index c9f90c9..72763d1 100644
 +                          errorBelch("bad value for --return-unused-memory");
 +                          error = true;
 +                      }
-+                      RtsFlags.GcFlags.returnUnusedMemoryDelay =
++                      RtsFlags.returnUnusedMemoryDelay =
 +                          fsecondsToTime(delaySeconds);
 +                  }
                    else if (strequal("internal-counters",
                                      &rts_argv[arg][2])) {
                        OPTION_SAFE;
 diff --git a/rts/Schedule.c b/rts/Schedule.c
-index 65f7259..fa3396c 100644
+index 65f7259..607d799 100644
 --- a/rts/Schedule.c
 +++ b/rts/Schedule.c
 @@ -90,6 +90,12 @@ bool heap_overflow = false;
@@ -61,11 +61,11 @@ index 65f7259..fa3396c 100644
  #if !defined(PROFILING)
              stopTimer();
  #endif
-+            if (RtsFlags.GcFlags.returnUnusedMemoryDelay == 0
++            if (RtsFlags.returnUnusedMemoryDelay == 0
 +                || RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_REQUESTED) {
 +                discardUnusedMemory();
 +                RELAXED_STORE(&idle_discard, IDLE_DISCARD_DONE);
-+            } else if (RtsFlags.GcFlags.returnUnusedMemoryDelay > 0) {
++            } else if (RtsFlags.returnUnusedMemoryDelay > 0) {
 +                RELAXED_STORE(&idle_discard, IDLE_DISCARD_ARMED);
 +            }
              break;
@@ -104,17 +104,17 @@ index e4f17af..55d5cbf 100644
  StgWord raiseExceptionHelper (StgRegTable *reg, StgTSO *tso, StgClosure *exception);
  
 diff --git a/rts/include/rts/Flags.h b/rts/include/rts/Flags.h
-index 6c94a52..54a6eb6 100644
+index 6c94a52..28d4d50 100644
 --- a/rts/include/rts/Flags.h
 +++ b/rts/include/rts/Flags.h
-@@ -51,6 +51,7 @@ typedef struct _GC_FLAGS {
-     bool heapSizeSuggestionAuto;
-     double  oldGenFactor;
-     double  returnDecayFactor;
-+    Time    returnUnusedMemoryDelay;
-     double  pcFreeHeap;
+@@ -347,6 +347,7 @@ typedef struct _RTS_FLAGS {
+     TICKY_FLAGS       TickyFlags;
+     PAR_FLAGS         ParFlags;
+     HPC_FLAGS         HpcFlags;
++    Time              returnUnusedMemoryDelay;
+ } RTS_FLAGS;
  
-     bool         useNonmoving; // default = false
+ #if defined(COMPILING_RTS_MAIN)
 diff --git a/rts/posix/OSMem.c b/rts/posix/OSMem.c
 index 9bc6c59..f603cc5 100644
 --- a/rts/posix/OSMem.c
@@ -144,7 +144,7 @@ index 9bc6c59..f603cc5 100644
  {
      void *mblock;
 diff --git a/rts/posix/ticker/Pthread.c b/rts/posix/ticker/Pthread.c
-index bd434e6..561e726 100644
+index bd434e6..62adc76 100644
 --- a/rts/posix/ticker/Pthread.c
 +++ b/rts/posix/ticker/Pthread.c
 @@ -101,12 +101,21 @@ static void *itimer_thread_func(void *_handle_tick)
@@ -156,9 +156,9 @@ index bd434e6..561e726 100644
              // should we really stop?
              if (stopped) {
 -                waitCondition(&start_cond, &mutex);
-+                if (RtsFlags.GcFlags.returnUnusedMemoryDelay > 0) {
++                if (RtsFlags.returnUnusedMemoryDelay > 0) {
 +                    idle = !timedWaitCondition(&start_cond, &mutex,
-+                                               RtsFlags.GcFlags.returnUnusedMemoryDelay);
++                                               RtsFlags.returnUnusedMemoryDelay);
 +                } else {
 +                    waitCondition(&start_cond, &mutex);
 +                }
@@ -171,7 +171,7 @@ index bd434e6..561e726 100644
              handle_tick(0);
          }
 diff --git a/rts/posix/ticker/TimerFd.c b/rts/posix/ticker/TimerFd.c
-index 6281abf..1fbe68c 100644
+index 6281abf..69523e6 100644
 --- a/rts/posix/ticker/TimerFd.c
 +++ b/rts/posix/ticker/TimerFd.c
 @@ -146,12 +146,21 @@ static void *itimer_thread_func(void *_handle_tick)
@@ -183,9 +183,9 @@ index 6281abf..1fbe68c 100644
              // should we really stop?
              if (stopped) {
 -                waitCondition(&start_cond, &mutex);
-+                if (RtsFlags.GcFlags.returnUnusedMemoryDelay > 0) {
++                if (RtsFlags.returnUnusedMemoryDelay > 0) {
 +                    idle = !timedWaitCondition(&start_cond, &mutex,
-+                                               RtsFlags.GcFlags.returnUnusedMemoryDelay);
++                                               RtsFlags.returnUnusedMemoryDelay);
 +                } else {
 +                    waitCondition(&start_cond, &mutex);
 +                }
@@ -227,14 +227,14 @@ index 5adde6c..a7f9dfe 100644
  
  #include "EndPrivate.h"
 diff --git a/rts/sm/GC.c b/rts/sm/GC.c
-index 5a47e7f..06136e9 100644
+index 5a47e7f..6971ccf 100644
 --- a/rts/sm/GC.c
 +++ b/rts/sm/GC.c
 @@ -1103,6 +1103,9 @@ GarbageCollect (struct GcConfig config,
        uint32_t returned = 0;
        if (got > need) {
            returned = returnMemoryToOS(got - need);
-+          if (RtsFlags.GcFlags.returnUnusedMemoryDelay == 0 && !deadlock_detect_gc) {
++          if (RtsFlags.returnUnusedMemoryDelay == 0 && !deadlock_detect_gc) {
 +              discard_free_list();
 +          }
        }
