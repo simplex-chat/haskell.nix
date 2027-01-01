@@ -19,8 +19,8 @@
  
 +pprNatCmmDecl config (CmmProc top_info lbl live (ListGraph blocks))
 +  | (blocks', paths@(_:_)) <- shareGcPaths config top_info blocks
-+  = pprNatCmmDecl config (CmmProc top_info lbl live (ListGraph blocks'))
-+    $$ vcat (map (pprGcPath config) paths)
++  = vcat (map (pprGcPath config) paths)
++    $$ pprNatCmmDecl config (CmmProc top_info lbl live (ListGraph blocks'))
 +
  pprNatCmmDecl config proc@(CmmProc top_info lbl _ (ListGraph blocks)) =
    let platform = ncgPlatform config
