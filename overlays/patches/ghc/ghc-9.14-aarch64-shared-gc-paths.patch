@@ -25,7 +25,7 @@
  pprNatCmmDecl config proc@(CmmProc top_info lbl _ (ListGraph blocks)) =
    let platform = ncgPlatform config
        with_dwarf = ncgDwarfEnabled config
-@@ -70,6 +83,178 @@
+@@ -70,6 +83,196 @@
  {-# SPECIALIZE pprNatCmmDecl :: NCGConfig -> NatCmmDecl RawCmmStatics Instr -> SDoc #-}
  {-# SPECIALIZE pprNatCmmDecl :: NCGConfig -> NatCmmDecl RawCmmStatics Instr -> HDoc #-} -- see Note [SPECIALIZE to HDoc] in GHC.Utils.Outputable
  
@@ -54,26 +54,28 @@
 +      maybe block (\path -> BasicBlock bid [B (TLabel (gcPathLabel path))]) (mapLookup bid paths)
 +
 +    gcPath start = do
-+      (bids, instrs) <- walk (8 :: Int) start
++      (bids, instrs) <- walk (8 :: Int) [] start
 +      guard (length instrs >= 2)
 +      pure (GcPath (gcPathLabelOf platform instrs) bids instrs)
 +
-+    walk 0 _ = Nothing
-+    walk n bid = do
++    walk 0 _ _ = Nothing
++    walk n written bid = do
 +      guard (bid /= entry && not (mapMember bid info))
 +      instrs <- mapLookup bid instrsOf
-+      (bids, path) <- follow n bid instrs
++      (bids, path) <- follow n written bid instrs
 +      pure (bid : bids, path)
 +
-+    follow n bid [] = mapLookup bid nextOf >>= walk (n - 1)
-+    follow n bid (instr : instrs) = case unAnn instr of
-+      i | isPseudo i -> follow n bid instrs
-+      MOV a b | a == b -> follow n bid instrs
-+      B (TBlock next) | null instrs -> walk (n - 1) next
-+      J (TBlock next) | null instrs -> walk (n - 1) next
++    follow n written bid [] = mapLookup bid nextOf >>= walk (n - 1) written
++    follow n written bid (instr : instrs) = case unAnn instr of
++      i | isPseudo i -> follow n written bid instrs
++      MOV a b | a == b -> follow n written bid instrs
++      B (TBlock next) | null instrs -> walk (n - 1) written next
++      J (TBlock next) | null instrs -> walk (n - 1) written next
 +      i@(B (TLabel l)) | null instrs, isGcEntry l -> Just ([], [i])
 +      i@(J (TLabel l)) | null instrs, isGcEntry l -> Just ([], [i])
-+      i | isPlainMove i -> fmap (i :) <$> follow n bid instrs
++      i | Just (uses, defs) <- plainMove i
++        , not (any (`elem` veneerRegs) (filter (`notElem` written) uses))
++        -> fmap (i :) <$> follow n (defs ++ written) bid instrs
 +      _ -> Nothing
 +
 +sharesGcPaths :: NCGConfig -> Bool
@@ -128,18 +130,34 @@
 +  LOCATION{} -> True
 +  _ -> False
 +
-+isPlainMove :: Instr -> Bool
-+isPlainMove instr = case instr of
-+  MOV a b -> all isPlainOperand [a, b]
-+  MOVK a b -> all isPlainOperand [a, b]
-+  MOVZ a b -> all isPlainOperand [a, b]
-+  FMOV a b -> all isPlainOperand [a, b]
-+  LDR _ a b -> all isPlainOperand [a, b]
-+  STR _ a b -> all isPlainOperand [a, b]
-+  ADD a b c -> all isPlainOperand [a, b, c]
-+  SUB a b c -> all isPlainOperand [a, b, c]
-+  ORR a b c -> all isPlainOperand [a, b, c]
-+  _ -> False
++plainMove :: Instr -> Maybe ([Reg], [Reg])
++plainMove instr = case instr of
++  MOV d s -> plain [d, s] (regsOf s, regsOf d)
++  MOVK d s -> plain [d, s] (regsOf s ++ regsOf d, regsOf d)
++  MOVZ d s -> plain [d, s] (regsOf s, regsOf d)
++  FMOV d s -> plain [d, s] (regsOf s, regsOf d)
++  LDR _ d s@(OpAddr _) -> plain [d, s] (regsOf s, regsOf d)
++  STR _ s d@(OpAddr _) -> plain [s, d] (regsOf s ++ regsOf d, [])
++  ADD d a b -> plain [d, a, b] (regsOf a ++ regsOf b, regsOf d)
++  SUB d a b -> plain [d, a, b] (regsOf a ++ regsOf b, regsOf d)
++  ORR d a b -> plain [d, a, b] (regsOf a ++ regsOf b, regsOf d)
++  _ -> Nothing
++  where
++    plain ops use = use <$ guard (all isPlainOperand ops)
++
++regsOf :: Operand -> [Reg]
++regsOf op = case op of
++  OpReg _ r -> [r]
++  OpRegExt _ r _ _ -> [r]
++  OpRegShift _ r _ _ -> [r]
++  OpImm _ -> []
++  OpImmShift{} -> []
++  OpAddr (AddrRegReg r1 r2) -> [r1, r2]
++  OpAddr (AddrRegImm r _) -> [r]
++  OpAddr (AddrReg r) -> [r]
++
++veneerRegs :: [Reg]
++veneerRegs = map (RegReal . RealRegSingle) [16, 17]
 +
 +isPlainOperand :: Operand -> Bool
 +isPlainOperand op = case op of
