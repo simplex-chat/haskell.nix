@@ -38,7 +38,7 @@
 +shareGcPaths :: NCGConfig -> LabelMap RawCmmStatics -> [NatBasicBlock Instr]
 +             -> ([NatBasicBlock Instr], [GcPath])
 +shareGcPaths config info blocks
-+  | sharesGcPaths config, not (mapNull paths)
++  | sharesGcPaths config (mapMember entry info), not (mapNull paths)
 +  = ( dropDeadBlocks (setFromList (concatMap gcPathBlocks (mapElems paths))) (map replaceStart blocks)
 +    , nubBy ((==) `on` gcPathLabel) (mapElems paths) )
 +  | otherwise
@@ -78,11 +78,11 @@
 +        -> fmap (i :) <$> follow n (defs ++ written) bid instrs
 +      _ -> Nothing
 +
-+sharesGcPaths :: NCGConfig -> Bool
-+sharesGcPaths config =
++sharesGcPaths :: NCGConfig -> Bool -> Bool
++sharesGcPaths config hasInfoTable =
 +  not (ncgDwarfEnabled config) && case platformOS platform of
 +    OSLinux  -> True
-+    OSDarwin -> platformHasSubsectionsViaSymbols platform
++    OSDarwin -> platformHasSubsectionsViaSymbols platform && hasInfoTable
 +    _        -> False
 +  where
 +    platform = ncgPlatform config
