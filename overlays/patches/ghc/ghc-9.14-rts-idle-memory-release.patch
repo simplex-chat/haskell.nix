@@ -155,30 +155,37 @@ index 6c94a52..28d4d50 100644
  
  #if defined(COMPILING_RTS_MAIN)
 diff --git a/rts/posix/OSMem.c b/rts/posix/OSMem.c
-index 9bc6c59..8104052 100644
+index 9bc6c59..f9f248a 100644
 --- a/rts/posix/OSMem.c
 +++ b/rts/posix/OSMem.c
-@@ -391,6 +391,24 @@ void osReleaseFreeMemory(void) {
+@@ -391,6 +391,31 @@ void osReleaseFreeMemory(void) {
      /* Nothing to do on POSIX */
  }
  
 +#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
-+# define DISCARD_PAGES(p, n) \
-+    (mmap(p, n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) == MAP_FAILED)
-+#elif defined(linux_HOST_OS) || defined(linux_android_HOST_OS)
-+# define DISCARD_PAGES(p, n) (madvise(p, n, MADV_DONTNEED) != 0)
-+#endif
-+
-+void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++void osDiscardMemory(void *at, W_ size)
 +{
-+#if defined(DISCARD_PAGES)
 +    W_ start = roundUpToPage((W_)at);
 +    W_ end = roundDownToPage((W_)at + size);
-+    if (start < end && DISCARD_PAGES((void *)start, end - start)) {
++    if (start < end && mmap((void *)start, end - start, PROT_READ | PROT_WRITE,
++                            MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) == MAP_FAILED) {
++        errorBelch("Unable to discard %" FMT_Word " bytes of memory", end - start);
++        errorBelch("Exiting. The system might be out of memory.");
++        stg_exit(EXIT_FAILURE);
++    }
++}
++#else
++void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++{
++#if defined(linux_HOST_OS) || defined(linux_android_HOST_OS)
++    W_ start = roundUpToPage((W_)at);
++    W_ end = roundDownToPage((W_)at + size);
++    if (start < end && madvise((void *)start, end - start, MADV_DONTNEED) != 0) {
 +        sysErrorBelch("unable to discard memory");
 +    }
 +#endif
 +}
++#endif
 +
  void osFreeAllMBlocks(void)
  {
