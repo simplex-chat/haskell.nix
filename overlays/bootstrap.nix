@@ -449,6 +449,7 @@ in {
                 ++ fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-timer-manager-wait-cap.patch
                 ++ onDarwin (onAarch64 (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-aarch64-darwin-subsections-via-symbols.patch))
                 ++ onAarch64 (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-aarch64-ncg-size.patch)
+                ++ onAarch64 (fromUntil "9.14" "9.15" ./patches/ghc/ghc-9.14-aarch64-shared-gc-paths.patch)
                 ;
         in ({
             ghc8107 = traceWarnOld "8.10" (final.callPackage ../compiler/ghc {

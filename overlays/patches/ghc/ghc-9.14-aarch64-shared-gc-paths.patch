@@ -1,0 +1,206 @@
+--- a/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
++++ b/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
+@@ -26,11 +26,24 @@
+ import GHC.Utils.Outputable
+ 
+ import GHC.Utils.Panic
++import GHC.Utils.Asm (sectionType)
++import GHC.Utils.Fingerprint (fingerprintString)
++import GHC.Data.FastString (fsLit)
++import GHC.Unit.Types (rtsUnitId)
++
++import Control.Monad (guard)
++import Data.Function (on)
++import Data.List (nubBy)
+ 
+ pprNatCmmDecl :: IsDoc doc => NCGConfig -> NatCmmDecl RawCmmStatics Instr -> doc
+ pprNatCmmDecl config (CmmData section dats) =
+   pprSectionAlign config section $$ pprDatas config dats
+ 
++pprNatCmmDecl config (CmmProc top_info lbl live (ListGraph blocks))
++  | (blocks', paths@(_:_)) <- shareGcPaths config top_info blocks
++  = pprNatCmmDecl config (CmmProc top_info lbl live (ListGraph blocks'))
++    $$ vcat (map (pprGcPath config) paths)
++
+ pprNatCmmDecl config proc@(CmmProc top_info lbl _ (ListGraph blocks)) =
+   let platform = ncgPlatform config
+       with_dwarf = ncgDwarfEnabled config
+@@ -70,6 +83,178 @@
+ {-# SPECIALIZE pprNatCmmDecl :: NCGConfig -> NatCmmDecl RawCmmStatics Instr -> SDoc #-}
+ {-# SPECIALIZE pprNatCmmDecl :: NCGConfig -> NatCmmDecl RawCmmStatics Instr -> HDoc #-} -- see Note [SPECIALIZE to HDoc] in GHC.Utils.Outputable
+ 
++data GcPath = GcPath
++  { gcPathLabel  :: CLabel
++  , gcPathBlocks :: [BlockId]
++  , gcPathInstrs :: [Instr]
++  }
++
++shareGcPaths :: NCGConfig -> LabelMap RawCmmStatics -> [NatBasicBlock Instr]
++             -> ([NatBasicBlock Instr], [GcPath])
++shareGcPaths config info blocks
++  | sharesGcPaths config, not (mapNull paths)
++  = ( dropDeadBlocks (setFromList (concatMap gcPathBlocks (mapElems paths))) (map replaceStart blocks)
++    , nubBy ((==) `on` gcPathLabel) (mapElems paths) )
++  | otherwise
++  = (blocks, [])
++  where
++    platform = ncgPlatform config
++    entry = blockId (head blocks)
++    instrsOf = mapFromList [(bid, instrs) | BasicBlock bid instrs <- blocks]
++    nextOf = mapFromList (zip (map blockId blocks) (map blockId (drop 1 blocks)))
++    paths = mapFromList [(bid, path) | BasicBlock bid _ <- drop 1 blocks, Just path <- [gcPath bid]]
++
++    replaceStart block@(BasicBlock bid _) =
++      maybe block (\path -> BasicBlock bid [B (TLabel (gcPathLabel path))]) (mapLookup bid paths)
++
++    gcPath start = do
++      (bids, instrs) <- walk (8 :: Int) start
++      guard (length instrs >= 2)
++      pure (GcPath (gcPathLabelOf platform instrs) bids instrs)
++
++    walk 0 _ = Nothing
++    walk n bid = do
++      guard (bid /= entry && not (mapMember bid info))
++      instrs <- mapLookup bid instrsOf
++      (bids, path) <- follow n bid instrs
++      pure (bid : bids, path)
++
++    follow n bid [] = mapLookup bid nextOf >>= walk (n - 1)
++    follow n bid (instr : instrs) = case unAnn instr of
++      i | isPseudo i -> follow n bid instrs
++      MOV a b | a == b -> follow n bid instrs
++      B (TBlock next) | null instrs -> walk (n - 1) next
++      J (TBlock next) | null instrs -> walk (n - 1) next
++      i@(B (TLabel l)) | null instrs, isGcEntry l -> Just ([], [i])
++      i@(J (TLabel l)) | null instrs, isGcEntry l -> Just ([], [i])
++      i | isPlainMove i -> fmap (i :) <$> follow n bid instrs
++      _ -> Nothing
++
++sharesGcPaths :: NCGConfig -> Bool
++sharesGcPaths config =
++  not (ncgDwarfEnabled config) && case platformOS platform of
++    OSLinux  -> True
++    OSDarwin -> platformHasSubsectionsViaSymbols platform
++    _        -> False
++  where
++    platform = ncgPlatform config
++
++dropDeadBlocks :: LabelSet -> [NatBasicBlock Instr] -> [NatBasicBlock Instr]
++dropDeadBlocks candidates blocks
++  | length live == length blocks = blocks
++  | otherwise = dropDeadBlocks candidates live
++  where
++    live = [block | (prev, block) <- zip (Nothing : map Just blocks) blocks, not (isDead prev block)]
++    targets = setFromList [bid | BasicBlock _ instrs <- blocks, instr <- instrs, bid <- blockTargets instr]
++    isDead prev (BasicBlock bid _) =
++      setMember bid candidates && not (setMember bid targets) && not (any fallsThrough prev)
++    fallsThrough (BasicBlock _ instrs) = case filter (not . isPseudo) (map unAnn instrs) of
++      [] -> True
++      instrs' -> not (isUnconditionalJump (last instrs'))
++
++blockTargets :: Instr -> [BlockId]
++blockTargets instr = jumpDestsOfInstr instr ++ case unAnn instr of
++  B (TLabel l) -> localBlock l
++  J (TLabel l) -> localBlock l
++  BCOND _ (TLabel l) -> localBlock l
++  CBZ _ (TLabel l) -> localBlock l
++  CBNZ _ (TLabel l) -> localBlock l
++  _ -> []
++  where
++    localBlock l = [bid | Just bid <- [maybeLocalBlockLabel l]]
++
++isUnconditionalJump :: Instr -> Bool
++isUnconditionalJump instr = case instr of
++  B{} -> True
++  J{} -> True
++  J_TBL{} -> True
++  _ -> False
++
++unAnn :: Instr -> Instr
++unAnn (ANN _ instr) = unAnn instr
++unAnn instr = instr
++
++isPseudo :: Instr -> Bool
++isPseudo instr = case instr of
++  COMMENT{} -> True
++  MULTILINE_COMMENT{} -> True
++  DELTA{} -> True
++  LOCATION{} -> True
++  _ -> False
++
++isPlainMove :: Instr -> Bool
++isPlainMove instr = case instr of
++  MOV a b -> all isPlainOperand [a, b]
++  MOVK a b -> all isPlainOperand [a, b]
++  MOVZ a b -> all isPlainOperand [a, b]
++  FMOV a b -> all isPlainOperand [a, b]
++  LDR _ a b -> all isPlainOperand [a, b]
++  STR _ a b -> all isPlainOperand [a, b]
++  ADD a b c -> all isPlainOperand [a, b, c]
++  SUB a b c -> all isPlainOperand [a, b, c]
++  ORR a b c -> all isPlainOperand [a, b, c]
++  _ -> False
++
++isPlainOperand :: Operand -> Bool
++isPlainOperand op = case op of
++  OpReg{} -> True
++  OpRegExt{} -> True
++  OpRegShift{} -> True
++  OpImm imm -> isPlainImm imm
++  OpImmShift imm _ _ -> isPlainImm imm
++  OpAddr (AddrRegReg _ _) -> True
++  OpAddr (AddrRegImm _ imm) -> isPlainImm imm
++  OpAddr (AddrReg _) -> True
++
++isPlainImm :: Imm -> Bool
++isPlainImm imm = case imm of
++  ImmInt _ -> True
++  ImmInteger _ -> True
++  ImmFloat _ -> True
++  ImmDouble _ -> True
++  ImmConstantSum a b -> isPlainImm a && isPlainImm b
++  ImmConstantDiff a b -> isPlainImm a && isPlainImm b
++  ImmCLbl _ -> False
++  ImmIndex _ _ -> False
++  ImmLit _ -> False
++
++isGcEntry :: CLabel -> Bool
++isGcEntry lbl = any (`elem` gcEntryLabels) (lbl : [l | Just (_, l) <- [dynamicLinkerLabelInfo lbl]])
++
++gcEntryLabels :: [CLabel]
++gcEntryLabels = map (mkCmmCodeLabel rtsUnitId . fsLit)
++  [ "__stg_gc_enter_1", "__stg_gc_fun"
++  , "stg_gc_noregs", "stg_gc_unpt_r1", "stg_gc_f1", "stg_gc_d1", "stg_gc_unbx_r1", "stg_gc_l1"
++  , "stg_gc_pp", "stg_gc_ppp", "stg_gc_pppp" ]
++
++gcPathLabelOf :: Platform -> [Instr] -> CLabel
++gcPathLabelOf platform instrs =
++  mkCmmCodeLabel rtsUnitId . fsLit $ "__stg_gc_slow_" ++ show (fingerprintString code)
++  where
++    code = showSDocOneLine defaultSDocContext (vcat (map (pprInstr platform) instrs))
++
++pprGcPath :: IsDoc doc => NCGConfig -> GcPath -> doc
++pprGcPath config path =
++  line (text ".ifndef" <+> name) $$
++  line section $$
++  pprAlignForSection platform Text $$
++  linkage $$
++  line (name <> char ':') $$
++  vcat (map (pprInstr platform) (gcPathInstrs path)) $$
++  pprSizeDecl platform lbl $$
++  line (text ".endif")
++  where
++    platform = ncgPlatform config
++    lbl = gcPathLabel path
++    name = pprAsmLabel platform lbl
++    section = case platformOS platform of
++      OSDarwin -> pprSectionHeader config (Section Text lbl)
++      _ -> text ".section .text." <> name <> text ",\"axG\"," <> sectionType platform "progbits"
++             <> comma <> name <> text ",comdat"
++    linkage = case platformOS platform of
++      OSDarwin -> lines_ [text "\t.private_extern" <+> name, text "\t.weak_definition" <+> name]
++      _ -> lines_ [text "\t.weak" <+> name, text "\t.hidden" <+> name, text "\t.type" <+> name <> text ", @function"]
++
+ pprLabel :: IsDoc doc => Platform -> CLabel -> doc
+ pprLabel platform lbl =
+    pprGloblDecl platform lbl
