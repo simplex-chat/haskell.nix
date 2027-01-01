@@ -1,5 +1,47 @@
+diff --git a/rts/RtsFlags.c b/rts/RtsFlags.c
+index c9f90c9..72763d1 100644
+--- a/rts/RtsFlags.c
++++ b/rts/RtsFlags.c
+@@ -166,6 +166,7 @@ void initRtsFlagsDefaults(void)
+     RtsFlags.GcFlags.pcFreeHeap         = 3;    /* 3% */
+     RtsFlags.GcFlags.oldGenFactor       = 2;
+     RtsFlags.GcFlags.returnDecayFactor  = 4;
++    RtsFlags.GcFlags.returnUnusedMemoryDelay = -1;
+     RtsFlags.GcFlags.useNonmoving       = false;
+     RtsFlags.GcFlags.nonmovingDenseAllocatorCount = 16;
+     RtsFlags.GcFlags.generations        = 2;
+@@ -345,6 +346,11 @@ usage_text[] = {
+ "            memory controlled by this factor (higher is slower). Setting the factor",
+ "            to 0 means memory is not returned.",
+ "            (default 4.0)",
++"  --return-unused-memory=<secs>",
++"            Returns the memory of free heap blocks and of the unused part of",
++"            the allocation area to the OS after <secs> of idle time following",
++"            an idle GC; 0 returns it at every major GC that returns memory and",
++"            at every idle GC (default: the memory is kept)",
+ "  -n<size>  Allocation area chunk size (0 = disabled, default: 0)",
+ "  -O<size>  Sets the minimum size of the old generation (default 1M)",
+ "  -M<size>  Sets the maximum heap size (default unlimited)  e.g.: -M256k -M1G",
+@@ -1023,6 +1029,17 @@ error = true;
+                       OPTION_UNSAFE;
+                       RtsFlags.MiscFlags.disableDelayedOsMemoryReturn = true;
+                   }
++                  else if (!strncmp("return-unused-memory=",
++                               &rts_argv[arg][2], 21)) {
++                      OPTION_UNSAFE;
++                      double delaySeconds = parseDouble(rts_argv[arg]+23, &error);
++                      if (error || delaySeconds < 0) {
++                          errorBelch("bad value for --return-unused-memory");
++                          error = true;
++                      }
++                      RtsFlags.GcFlags.returnUnusedMemoryDelay =
++                          fsecondsToTime(delaySeconds);
++                  }
+                   else if (strequal("internal-counters",
+                                     &rts_argv[arg][2])) {
+                       OPTION_SAFE;
 diff --git a/rts/Schedule.c b/rts/Schedule.c
-index 65f7259..e985901 100644
+index 65f7259..fa3396c 100644
 --- a/rts/Schedule.c
 +++ b/rts/Schedule.c
 @@ -90,6 +90,12 @@ bool heap_overflow = false;
@@ -15,20 +57,21 @@ index 65f7259..e985901 100644
  /* if this flag is set as well, give up execution
   * LOCK: none (changes monotonically)
   */
-@@ -1960,6 +1966,12 @@ delete_threads_and_gc:
+@@ -1960,6 +1966,13 @@ delete_threads_and_gc:
  #if !defined(PROFILING)
              stopTimer();
  #endif
-+            if (RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_REQUESTED) {
++            if (RtsFlags.GcFlags.returnUnusedMemoryDelay == 0
++                || RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_REQUESTED) {
 +                discardUnusedMemory();
 +                RELAXED_STORE(&idle_discard, IDLE_DISCARD_DONE);
-+            } else {
++            } else if (RtsFlags.GcFlags.returnUnusedMemoryDelay > 0) {
 +                RELAXED_STORE(&idle_discard, IDLE_DISCARD_ARMED);
 +            }
              break;
          }
          // fall through...
-@@ -2958,6 +2970,18 @@ void wakeUpRts(void)
+@@ -2958,6 +2971,18 @@ void wakeUpRts(void)
  }
  #endif
  
@@ -48,20 +91,30 @@ index 65f7259..e985901 100644
     Deleting threads
  
 diff --git a/rts/Schedule.h b/rts/Schedule.h
-index e4f17af..9bab3c8 100644
+index e4f17af..55d5cbf 100644
 --- a/rts/Schedule.h
 +++ b/rts/Schedule.h
-@@ -43,6 +43,10 @@ void scheduleThreadOn(Capability *cap, StgWord cpu, StgTSO *tso);
+@@ -43,6 +43,8 @@ void scheduleThreadOn(Capability *cap, StgWord cpu, StgTSO *tso);
  void wakeUpRts(void);
  #endif
  
-+#define IDLE_DISCARD_DELAY SecondsToTime(5)
-+
 +void requestIdleDiscard(void);
 +
  /* raiseExceptionHelper */
  StgWord raiseExceptionHelper (StgRegTable *reg, StgTSO *tso, StgClosure *exception);
  
+diff --git a/rts/include/rts/Flags.h b/rts/include/rts/Flags.h
+index 6c94a52..54a6eb6 100644
+--- a/rts/include/rts/Flags.h
++++ b/rts/include/rts/Flags.h
+@@ -51,6 +51,7 @@ typedef struct _GC_FLAGS {
+     bool heapSizeSuggestionAuto;
+     double  oldGenFactor;
+     double  returnDecayFactor;
++    Time    returnUnusedMemoryDelay;
+     double  pcFreeHeap;
+ 
+     bool         useNonmoving; // default = false
 diff --git a/rts/posix/OSMem.c b/rts/posix/OSMem.c
 index 9bc6c59..f603cc5 100644
 --- a/rts/posix/OSMem.c
@@ -91,10 +144,10 @@ index 9bc6c59..f603cc5 100644
  {
      void *mblock;
 diff --git a/rts/posix/ticker/Pthread.c b/rts/posix/ticker/Pthread.c
-index bd434e6..9eb2fd7 100644
+index bd434e6..561e726 100644
 --- a/rts/posix/ticker/Pthread.c
 +++ b/rts/posix/ticker/Pthread.c
-@@ -101,12 +101,16 @@ static void *itimer_thread_func(void *_handle_tick)
+@@ -101,12 +101,21 @@ static void *itimer_thread_func(void *_handle_tick)
          // first try a cheap test
          TSAN_ANNOTATE_BENIGN_RACE(&stopped, "itimer_thread_func");
          if (RELAXED_LOAD(&stopped)) {
@@ -103,7 +156,12 @@ index bd434e6..9eb2fd7 100644
              // should we really stop?
              if (stopped) {
 -                waitCondition(&start_cond, &mutex);
-+                idle = !timedWaitCondition(&start_cond, &mutex, IDLE_DISCARD_DELAY);
++                if (RtsFlags.GcFlags.returnUnusedMemoryDelay > 0) {
++                    idle = !timedWaitCondition(&start_cond, &mutex,
++                                               RtsFlags.GcFlags.returnUnusedMemoryDelay);
++                } else {
++                    waitCondition(&start_cond, &mutex);
++                }
              }
              OS_RELEASE_LOCK(&mutex);
 +            if (idle) {
@@ -113,10 +171,10 @@ index bd434e6..9eb2fd7 100644
              handle_tick(0);
          }
 diff --git a/rts/posix/ticker/TimerFd.c b/rts/posix/ticker/TimerFd.c
-index 6281abf..6ae2a16 100644
+index 6281abf..1fbe68c 100644
 --- a/rts/posix/ticker/TimerFd.c
 +++ b/rts/posix/ticker/TimerFd.c
-@@ -146,12 +146,16 @@ static void *itimer_thread_func(void *_handle_tick)
+@@ -146,12 +146,21 @@ static void *itimer_thread_func(void *_handle_tick)
          // first try a cheap test
          TSAN_ANNOTATE_BENIGN_RACE(&stopped, "itimer_thread_func");
          if (RELAXED_LOAD(&stopped)) {
@@ -125,7 +183,12 @@ index 6281abf..6ae2a16 100644
              // should we really stop?
              if (stopped) {
 -                waitCondition(&start_cond, &mutex);
-+                idle = !timedWaitCondition(&start_cond, &mutex, IDLE_DISCARD_DELAY);
++                if (RtsFlags.GcFlags.returnUnusedMemoryDelay > 0) {
++                    idle = !timedWaitCondition(&start_cond, &mutex,
++                                               RtsFlags.GcFlags.returnUnusedMemoryDelay);
++                } else {
++                    waitCondition(&start_cond, &mutex);
++                }
              }
              OS_RELEASE_LOCK(&mutex);
 +            if (idle) {
@@ -163,6 +226,20 @@ index 5adde6c..a7f9dfe 100644
 +RTS_PRIVATE void discard_free_list(void);
  
  #include "EndPrivate.h"
+diff --git a/rts/sm/GC.c b/rts/sm/GC.c
+index 5a47e7f..06136e9 100644
+--- a/rts/sm/GC.c
++++ b/rts/sm/GC.c
+@@ -1103,6 +1103,9 @@ GarbageCollect (struct GcConfig config,
+       uint32_t returned = 0;
+       if (got > need) {
+           returned = returnMemoryToOS(got - need);
++          if (RtsFlags.GcFlags.returnUnusedMemoryDelay == 0 && !deadlock_detect_gc) {
++              discard_free_list();
++          }
+       }
+       traceEventMemReturn(cap, got, need, returned);
+ 
 diff --git a/rts/sm/OSMem.h b/rts/sm/OSMem.h
 index 6ccbc6d..8a78d03 100644
 --- a/rts/sm/OSMem.h
