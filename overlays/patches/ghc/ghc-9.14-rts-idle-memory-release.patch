@@ -1,5 +1,5 @@
 diff --git a/rts/RtsFlags.c b/rts/RtsFlags.c
-index c9f90c9..d45dc2b 100644
+index c9f90c9..bcd3089 100644
 --- a/rts/RtsFlags.c
 +++ b/rts/RtsFlags.c
 @@ -302,6 +302,7 @@ void initRtsFlagsDefaults(void)
@@ -10,19 +10,22 @@ index c9f90c9..d45dc2b 100644
  }
  
  static const char *
-@@ -345,6 +346,11 @@ usage_text[] = {
+@@ -345,6 +346,14 @@ usage_text[] = {
  "            memory controlled by this factor (higher is slower). Setting the factor",
  "            to 0 means memory is not returned.",
  "            (default 4.0)",
 +"  --return-unused-memory=<secs>",
 +"            Returns the memory of free heap blocks and of the unused part of",
-+"            the allocation area to the OS after <secs> of idle time following",
-+"            an idle GC; 0 returns it at every major GC that returns memory and",
-+"            at every idle GC (default: the memory is kept)",
++"            the allocation area to the OS, on Linux, Android and Darwin.",
++"            With <secs> > 0 both are returned once the program has been idle",
++"            for <secs> after an idle GC; this needs the threaded RTS, idle GC",
++"            (-I) and the pthread or timerfd ticker. With 0 the free blocks are",
++"            returned at every major GC that returns memory, and both at every",
++"            idle GC. (default: the memory is kept)",
  "  -n<size>  Allocation area chunk size (0 = disabled, default: 0)",
  "  -O<size>  Sets the minimum size of the old generation (default 1M)",
  "  -M<size>  Sets the maximum heap size (default unlimited)  e.g.: -M256k -M1G",
-@@ -1023,6 +1029,17 @@ error = true;
+@@ -1023,6 +1032,18 @@ error = true;
                        OPTION_UNSAFE;
                        RtsFlags.MiscFlags.disableDelayedOsMemoryReturn = true;
                    }
@@ -30,18 +33,19 @@ index c9f90c9..d45dc2b 100644
 +                               &rts_argv[arg][2], 21)) {
 +                      OPTION_UNSAFE;
 +                      double delaySeconds = parseDouble(rts_argv[arg]+23, &error);
-+                      if (error || delaySeconds < 0) {
++                      if (error || !(delaySeconds >= 0 && delaySeconds < (double)TIME_MAX / TIME_RESOLUTION)) {
 +                          errorBelch("bad value for --return-unused-memory");
 +                          error = true;
++                      } else {
++                          RtsFlags.returnUnusedMemoryDelay =
++                              fsecondsToTime(delaySeconds);
 +                      }
-+                      RtsFlags.returnUnusedMemoryDelay =
-+                          fsecondsToTime(delaySeconds);
 +                  }
                    else if (strequal("internal-counters",
                                      &rts_argv[arg][2])) {
                        OPTION_SAFE;
 diff --git a/rts/Schedule.c b/rts/Schedule.c
-index 65f7259..607d799 100644
+index 65f7259..e9329b9 100644
 --- a/rts/Schedule.c
 +++ b/rts/Schedule.c
 @@ -90,6 +90,12 @@ bool heap_overflow = false;
@@ -57,10 +61,10 @@ index 65f7259..607d799 100644
  /* if this flag is set as well, give up execution
   * LOCK: none (changes monotonically)
   */
-@@ -1960,6 +1966,13 @@ delete_threads_and_gc:
- #if !defined(PROFILING)
-             stopTimer();
- #endif
+@@ -1957,6 +1963,13 @@ delete_threads_and_gc:
+             // fact that we've done a GC and turn off the timer signal;
+             // it will get re-enabled if we run any threads after the GC.
+             setRecentActivity(ACTIVITY_DONE_GC);
 +            if (RtsFlags.returnUnusedMemoryDelay == 0
 +                || RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_REQUESTED) {
 +                discardUnusedMemory();
@@ -68,17 +72,27 @@ index 65f7259..607d799 100644
 +            } else if (RtsFlags.returnUnusedMemoryDelay > 0) {
 +                RELAXED_STORE(&idle_discard, IDLE_DISCARD_ARMED);
 +            }
-             break;
-         }
-         // fall through...
-@@ -2958,6 +2971,18 @@ void wakeUpRts(void)
+ #if !defined(PROFILING)
+             stopTimer();
+ #endif
+@@ -2958,6 +2971,28 @@ void wakeUpRts(void)
  }
  #endif
  
++Time idleDiscardTimeout(void)
++{
++#if defined(THREADED_RTS)
++    if (RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_ARMED) {
++        return stg_max(RtsFlags.returnUnusedMemoryDelay, RtsFlags.GcFlags.interIdleGCWait);
++    }
++#endif
++    return 0;
++}
++
 +void requestIdleDiscard(void)
 +{
 +#if defined(THREADED_RTS)
-+    if (RtsFlags.GcFlags.doIdleGC && RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_ARMED
++    if (RELAXED_LOAD(&idle_discard) == IDLE_DISCARD_ARMED
 +        && cas(&recent_activity, ACTIVITY_DONE_GC, ACTIVITY_INACTIVE) == ACTIVITY_DONE_GC) {
 +        RELAXED_STORE(&idle_discard, IDLE_DISCARD_REQUESTED);
 +        startTimer();
@@ -91,18 +105,43 @@ index 65f7259..607d799 100644
     Deleting threads
  
 diff --git a/rts/Schedule.h b/rts/Schedule.h
-index e4f17af..55d5cbf 100644
+index e4f17af..9cf1cc8 100644
 --- a/rts/Schedule.h
 +++ b/rts/Schedule.h
-@@ -43,6 +43,8 @@ void scheduleThreadOn(Capability *cap, StgWord cpu, StgTSO *tso);
+@@ -43,6 +43,9 @@ void scheduleThreadOn(Capability *cap, StgWord cpu, StgTSO *tso);
  void wakeUpRts(void);
  #endif
  
++Time idleDiscardTimeout(void);
 +void requestIdleDiscard(void);
 +
  /* raiseExceptionHelper */
  StgWord raiseExceptionHelper (StgRegTable *reg, StgTSO *tso, StgClosure *exception);
  
+@@ -95,6 +98,11 @@ INLINE_HEADER enum SchedState getSchedState(void)
+  * If the scheduler finds ACTIVITY_INACTIVE, then it sets
+  * ACTIVITY_DONE_GC, performs the GC and calls stopTimer().
+  *
++ * With --return-unused-memory=<secs> and <secs> > 0, the stopped timer
++ * sets ACTIVITY_DONE_GC back to ACTIVITY_INACTIVE once per idle period,
++ * after <secs> without activity, and calls wakeUpRts(), so that one more
++ * idle GC returns unused memory to the OS.
++ *
+  * If the scheduler finds ACTIVITY_DONE_GC and it has a thread to run,
+  * it enables the timer again with startTimer().
+  */
+@@ -113,8 +121,9 @@ enum RecentActivity {
+ /* Recent activity flag.
+  * Locks required  : Transition from MAYBE_NO to INACTIVE
+  * happens in the timer signal, so it is atomic.  Transition from
+- * INACTIVE to DONE_GC happens under sched_mutex.  No lock required
+- * to set it to ACTIVITY_YES.
++ * INACTIVE to DONE_GC happens under sched_mutex.  Transition from
++ * DONE_GC back to INACTIVE by the stopped timer is a compare-and-swap.
++ * No lock required to set it to ACTIVITY_YES.
+  *
+  * N.B. we must always use atomics here since even in the non-threaded runtime
+  * the timer may be provided via a signal.
 diff --git a/rts/include/rts/Flags.h b/rts/include/rts/Flags.h
 index 6c94a52..28d4d50 100644
 --- a/rts/include/rts/Flags.h
@@ -116,25 +155,26 @@ index 6c94a52..28d4d50 100644
  
  #if defined(COMPILING_RTS_MAIN)
 diff --git a/rts/posix/OSMem.c b/rts/posix/OSMem.c
-index 9bc6c59..f603cc5 100644
+index 9bc6c59..8104052 100644
 --- a/rts/posix/OSMem.c
 +++ b/rts/posix/OSMem.c
-@@ -391,6 +391,23 @@ void osReleaseFreeMemory(void) {
+@@ -391,6 +391,24 @@ void osReleaseFreeMemory(void) {
      /* Nothing to do on POSIX */
  }
  
-+#if defined(MADV_FREE_REUSABLE)
-+# define DISCARD_ADVICE MADV_FREE_REUSABLE
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++# define DISCARD_PAGES(p, n) \
++    (mmap(p, n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) == MAP_FAILED)
 +#elif defined(linux_HOST_OS) || defined(linux_android_HOST_OS)
-+# define DISCARD_ADVICE MADV_DONTNEED
++# define DISCARD_PAGES(p, n) (madvise(p, n, MADV_DONTNEED) != 0)
 +#endif
 +
 +void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
 +{
-+#if defined(DISCARD_ADVICE)
++#if defined(DISCARD_PAGES)
 +    W_ start = roundUpToPage((W_)at);
 +    W_ end = roundDownToPage((W_)at + size);
-+    if (start < end && madvise((void *)start, end - start, DISCARD_ADVICE) < 0) {
++    if (start < end && DISCARD_PAGES((void *)start, end - start)) {
 +        sysErrorBelch("unable to discard memory");
 +    }
 +#endif
@@ -144,7 +184,7 @@ index 9bc6c59..f603cc5 100644
  {
      void *mblock;
 diff --git a/rts/posix/ticker/Pthread.c b/rts/posix/ticker/Pthread.c
-index bd434e6..62adc76 100644
+index bd434e6..c2d5cfe 100644
 --- a/rts/posix/ticker/Pthread.c
 +++ b/rts/posix/ticker/Pthread.c
 @@ -101,12 +101,21 @@ static void *itimer_thread_func(void *_handle_tick)
@@ -156,9 +196,9 @@ index bd434e6..62adc76 100644
              // should we really stop?
              if (stopped) {
 -                waitCondition(&start_cond, &mutex);
-+                if (RtsFlags.returnUnusedMemoryDelay > 0) {
-+                    idle = !timedWaitCondition(&start_cond, &mutex,
-+                                               RtsFlags.returnUnusedMemoryDelay);
++                Time timeout = idleDiscardTimeout();
++                if (timeout > 0) {
++                    idle = !timedWaitCondition(&start_cond, &mutex, timeout);
 +                } else {
 +                    waitCondition(&start_cond, &mutex);
 +                }
@@ -171,7 +211,7 @@ index bd434e6..62adc76 100644
              handle_tick(0);
          }
 diff --git a/rts/posix/ticker/TimerFd.c b/rts/posix/ticker/TimerFd.c
-index 6281abf..69523e6 100644
+index 6281abf..f7c1d01 100644
 --- a/rts/posix/ticker/TimerFd.c
 +++ b/rts/posix/ticker/TimerFd.c
 @@ -146,12 +146,21 @@ static void *itimer_thread_func(void *_handle_tick)
@@ -183,9 +223,9 @@ index 6281abf..69523e6 100644
              // should we really stop?
              if (stopped) {
 -                waitCondition(&start_cond, &mutex);
-+                if (RtsFlags.returnUnusedMemoryDelay > 0) {
-+                    idle = !timedWaitCondition(&start_cond, &mutex,
-+                                               RtsFlags.returnUnusedMemoryDelay);
++                Time timeout = idleDiscardTimeout();
++                if (timeout > 0) {
++                    idle = !timedWaitCondition(&start_cond, &mutex, timeout);
 +                } else {
 +                    waitCondition(&start_cond, &mutex);
 +                }
