@@ -1,5 +1,21 @@
+diff --git a/rts/HeapStackCheck.cmm b/rts/HeapStackCheck.cmm
+index fb314df..f454143 100644
+--- a/rts/HeapStackCheck.cmm
++++ b/rts/HeapStackCheck.cmm
+@@ -126,6 +126,11 @@ stg_gc_noregs
+               %zx64(BYTES_TO_WDS(bdescr_free(CurrentNursery) -
+                                  bdescr_start(CurrentNursery)));
+             CurrentNursery = bdescr_link(CurrentNursery);
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++            if ((TO_W_(bdescr_flags(CurrentNursery)) & BF_RELEASED) != 0) {
++                foreign "C" reuseNurseryRun(CurrentNursery "ptr");
++            }
++#endif
+             bdescr_free(CurrentNursery) = bdescr_start(CurrentNursery);
+             OPEN_NURSERY();
+ 
 diff --git a/rts/RtsFlags.c b/rts/RtsFlags.c
-index c9f90c9..bcd3089 100644
+index c9f90c9..cc81752 100644
 --- a/rts/RtsFlags.c
 +++ b/rts/RtsFlags.c
 @@ -302,6 +302,7 @@ void initRtsFlagsDefaults(void)
@@ -10,7 +26,7 @@ index c9f90c9..bcd3089 100644
  }
  
  static const char *
-@@ -345,6 +346,14 @@ usage_text[] = {
+@@ -345,6 +346,15 @@ usage_text[] = {
  "            memory controlled by this factor (higher is slower). Setting the factor",
  "            to 0 means memory is not returned.",
  "            (default 4.0)",
@@ -18,14 +34,15 @@ index c9f90c9..bcd3089 100644
 +"            Returns the memory of free heap blocks and of the unused part of",
 +"            the allocation area to the OS, on Linux, Android and Darwin.",
 +"            With <secs> > 0 both are returned once the program has been idle",
-+"            for <secs> after an idle GC; this needs the threaded RTS, idle GC",
-+"            (-I) and the pthread or timerfd ticker. With 0 the free blocks are",
-+"            returned at every major GC that returns memory, and both at every",
-+"            idle GC. (default: the memory is kept)",
++"            for <secs>, or for the -Iw time if it is longer, after an idle GC;",
++"            this needs the threaded RTS, idle GC (-I) and the pthread or",
++"            timerfd ticker. With 0 the free blocks are returned at every major",
++"            GC that returns memory, and both at every idle GC.",
++"            (default: the memory is kept)",
  "  -n<size>  Allocation area chunk size (0 = disabled, default: 0)",
  "  -O<size>  Sets the minimum size of the old generation (default 1M)",
  "  -M<size>  Sets the maximum heap size (default unlimited)  e.g.: -M256k -M1G",
-@@ -1023,6 +1032,18 @@ error = true;
+@@ -1023,6 +1033,18 @@ error = true;
                        OPTION_UNSAFE;
                        RtsFlags.MiscFlags.disableDelayedOsMemoryReturn = true;
                    }
@@ -105,7 +122,7 @@ index 65f7259..e9329b9 100644
     Deleting threads
  
 diff --git a/rts/Schedule.h b/rts/Schedule.h
-index e4f17af..9cf1cc8 100644
+index e4f17af..f7669df 100644
 --- a/rts/Schedule.h
 +++ b/rts/Schedule.h
 @@ -43,6 +43,9 @@ void scheduleThreadOn(Capability *cap, StgWord cpu, StgTSO *tso);
@@ -118,19 +135,20 @@ index e4f17af..9cf1cc8 100644
  /* raiseExceptionHelper */
  StgWord raiseExceptionHelper (StgRegTable *reg, StgTSO *tso, StgClosure *exception);
  
-@@ -95,6 +98,11 @@ INLINE_HEADER enum SchedState getSchedState(void)
+@@ -95,6 +98,12 @@ INLINE_HEADER enum SchedState getSchedState(void)
   * If the scheduler finds ACTIVITY_INACTIVE, then it sets
   * ACTIVITY_DONE_GC, performs the GC and calls stopTimer().
   *
 + * With --return-unused-memory=<secs> and <secs> > 0, the stopped timer
 + * sets ACTIVITY_DONE_GC back to ACTIVITY_INACTIVE once per idle period,
-+ * after <secs> without activity, and calls wakeUpRts(), so that one more
-+ * idle GC returns unused memory to the OS.
++ * after <secs>, or the -Iw time if it is longer, without activity, and
++ * calls wakeUpRts(), so that one more idle GC returns unused memory to
++ * the OS.
 + *
   * If the scheduler finds ACTIVITY_DONE_GC and it has a thread to run,
   * it enables the timer again with startTimer().
   */
-@@ -113,8 +121,9 @@ enum RecentActivity {
+@@ -113,8 +122,9 @@ enum RecentActivity {
  /* Recent activity flag.
   * Locks required  : Transition from MAYBE_NO to INACTIVE
   * happens in the timer signal, so it is atomic.  Transition from
@@ -154,42 +172,76 @@ index 6c94a52..28d4d50 100644
  } RTS_FLAGS;
  
  #if defined(COMPILING_RTS_MAIN)
+diff --git a/rts/include/rts/storage/Block.h b/rts/include/rts/storage/Block.h
+index 6369992..085a590 100644
+--- a/rts/include/rts/storage/Block.h
++++ b/rts/include/rts/storage/Block.h
+@@ -178,6 +178,7 @@ typedef struct bdescr_ {
+  * onto nonmoving_large_objects. The mark phase ignores objects which aren't
+  * so-flagged */
+ #define BF_NONMOVING_SWEEPING 2048
++#define BF_RELEASED  4096
+ /* Maximum flag value (do not define anything higher than this!) */
+ #define BF_FLAG_MAX  (1 << 15)
+ 
 diff --git a/rts/posix/OSMem.c b/rts/posix/OSMem.c
-index 9bc6c59..f9f248a 100644
+index 9bc6c59..884c720 100644
 --- a/rts/posix/OSMem.c
 +++ b/rts/posix/OSMem.c
-@@ -391,6 +391,31 @@ void osReleaseFreeMemory(void) {
+@@ -391,6 +391,41 @@ void osReleaseFreeMemory(void) {
      /* Nothing to do on POSIX */
  }
  
 +#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
-+void osDiscardMemory(void *at, W_ size)
-+{
-+    W_ start = roundUpToPage((W_)at);
-+    W_ end = roundDownToPage((W_)at + size);
-+    if (start < end && mmap((void *)start, end - start, PROT_READ | PROT_WRITE,
-+                            MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) == MAP_FAILED) {
-+        errorBelch("Unable to discard %" FMT_Word " bytes of memory", end - start);
-+        errorBelch("Exiting. The system might be out of memory.");
-+        stg_exit(EXIT_FAILURE);
-+    }
-+}
-+#else
-+void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
-+{
-+#if defined(linux_HOST_OS) || defined(linux_android_HOST_OS)
-+    W_ start = roundUpToPage((W_)at);
-+    W_ end = roundDownToPage((W_)at + size);
-+    if (start < end && madvise((void *)start, end - start, MADV_DONTNEED) != 0) {
-+        sysErrorBelch("unable to discard memory");
-+    }
++# define DISCARD_ADVICE MADV_FREE_REUSABLE
++#elif defined(linux_HOST_OS) || defined(linux_android_HOST_OS)
++# define DISCARD_ADVICE MADV_DONTNEED
 +#endif
++
++bool osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++{
++#if defined(DISCARD_ADVICE)
++    W_ start = roundUpToPage((W_)at);
++    W_ end = roundDownToPage((W_)at + size);
++    if (start >= end) {
++        return false;
++    }
++    if (madvise((void *)start, end - start, DISCARD_ADVICE) != 0) {
++        sysErrorBelch("unable to discard memory");
++        return false;
++    }
++    return true;
++#else
++    return false;
++#endif
++}
++
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++void osReuseMemory(void *at, W_ size)
++{
++    W_ start = roundDownToPage((W_)at);
++    W_ end = roundUpToPage((W_)at + size);
++    if (madvise((void *)start, end - start, MADV_FREE_REUSE) != 0) {
++        sysErrorBelch("unable to reuse memory");
++    }
 +}
 +#endif
 +
  void osFreeAllMBlocks(void)
  {
      void *mblock;
+@@ -657,6 +692,11 @@ void osCommitMemory(void *at, W_ size)
+         errorBelch("Exiting. The system might be out of memory.");
+         stg_exit(EXIT_FAILURE);
+     }
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++    if (RtsFlags.returnUnusedMemoryDelay >= 0) {
++        osReuseMemory(at, size);
++    }
++#endif
+ }
+ 
+ /* Note [MADV_FREE and MADV_DONTNEED]
 diff --git a/rts/posix/ticker/Pthread.c b/rts/posix/ticker/Pthread.c
 index bd434e6..c2d5cfe 100644
 --- a/rts/posix/ticker/Pthread.c
@@ -245,10 +297,171 @@ index 6281abf..f7c1d01 100644
              handle_tick(0);
          }
 diff --git a/rts/sm/BlockAlloc.c b/rts/sm/BlockAlloc.c
-index f5c2124..0aeed2e 100644
+index f5c2124..59552c9 100644
 --- a/rts/sm/BlockAlloc.c
 +++ b/rts/sm/BlockAlloc.c
-@@ -1446,3 +1446,13 @@ void clear_free_list(void) {
+@@ -314,6 +314,21 @@ setup_tail (bdescr *bd)
+     }
+ }
+ 
++STATIC_INLINE void
++merge_released (bdescr *into, bdescr *from)
++{
++    set_released(into, is_released(into) || is_released(from));
++}
++
++STATIC_INLINE void
++reuse_group (bdescr *bd STG_UNUSED)
++{
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++    osReuseMemory(bd->start, (W_)bd->blocks * BLOCK_SIZE);
++    set_released(bd, false);
++#endif
++}
++
+ 
+ // Take a free block group bd, and split off a group of size n from
+ // it.  Adjust the free list as necessary, and return the new group.
+@@ -501,6 +516,7 @@ alloc_mega_group (uint32_t node, StgWord mblocks)
+ 
+         best->blocks = MBLOCK_GROUP_BLOCKS(best_mblocks - mblocks);
+         initMBlock(MBLOCK_ROUND_DOWN(bd), node);
++        set_released(bd, is_released(best));
+     }
+     else
+     {
+@@ -512,6 +528,7 @@ alloc_mega_group (uint32_t node, StgWord mblocks)
+         }
+         initMBlock(mblock, node); // only need to init the 1st one
+         bd = FIRST_BDESCR(mblock);
++        set_released(bd, false);
+     }
+     bd->blocks = MBLOCK_GROUP_BLOCKS(mblocks);
+     return bd;
+@@ -522,6 +539,7 @@ allocGroupOnNode (uint32_t node, W_ n)
+ {
+     bdescr *bd, *rem;
+     StgWord ln;
++    bool released;
+ 
+     if (n == 0) barf("allocGroup: requested zero blocks");
+ 
+@@ -536,6 +554,9 @@ allocGroupOnNode (uint32_t node, W_ n)
+         recordAllocatedBlocks(node, mblocks * BLOCKS_PER_MBLOCK);
+ 
+         bd = alloc_mega_group(node, mblocks);
++        if (is_released(bd)) {
++            reuse_group(bd);
++        }
+         // only the bdescrs of the first MB are required to be initialised
+         initGroup(bd);
+         goto finish;
+@@ -560,6 +581,9 @@ allocGroupOnNode (uint32_t node, W_ n)
+ #endif
+ 
+         bd = alloc_mega_group(node,1);
++        if (is_released(bd)) {
++            reuse_group(bd);
++        }
+         bd->blocks = n;
+         initGroup(bd);                   // we know the group will fit
+         rem = bd + n;
+@@ -571,6 +595,7 @@ allocGroupOnNode (uint32_t node, W_ n)
+     }
+ 
+     bd = free_list[node][ln];
++    released = is_released(bd);
+ 
+     if (bd->blocks == n)                // exactly the right size!
+     {
+@@ -588,6 +613,10 @@ allocGroupOnNode (uint32_t node, W_ n)
+         barf("allocGroup: free list corrupted");
+     }
+ 
++    if (released) {
++        reuse_group(bd);
++    }
++
+ finish:
+     IF_DEBUG(zero_on_gc, memset(bd->start, 0xaa, bd->blocks * BLOCK_SIZE));
+     IF_DEBUG(sanity, checkFreeListSanity());
+@@ -736,6 +765,7 @@ bdescr* allocLargeChunkOnNode (uint32_t node, W_ min, W_ max)
+ {
+     bdescr *bd;
+     StgWord ln, lnmax;
++    bool released;
+ 
+     if (min >= BLOCKS_PER_MBLOCK) {
+         return allocGroupOnNode(node,max);
+@@ -751,6 +781,7 @@ bdescr* allocLargeChunkOnNode (uint32_t node, W_ min, W_ max)
+         return allocGroupOnNode(node,max);
+     }
+     bd = free_list[node][ln];
++    released = is_released(bd);
+ 
+     if (bd->blocks <= max)              // exactly the right size!
+     {
+@@ -766,6 +797,9 @@ bdescr* allocLargeChunkOnNode (uint32_t node, W_ min, W_ max)
+ 
+     recordAllocatedBlocks(node, bd->blocks);
+ 
++    if (released) {
++        reuse_group(bd);
++    }
+     IF_DEBUG(zero_on_gc, memset(bd->start, 0xaa, bd->blocks * BLOCK_SIZE));
+     IF_DEBUG(sanity, checkFreeListSanity());
+     return bd;
+@@ -834,6 +868,7 @@ coalesce_mblocks (bdescr *p)
+         p->blocks  = MBLOCK_GROUP_BLOCKS(BLOCKS_TO_MBLOCKS(p->blocks) +
+                                          BLOCKS_TO_MBLOCKS(q->blocks));
+         p->link = q->link;
++        merge_released(p, q);
+         return p;
+     }
+     return q;
+@@ -966,6 +1001,9 @@ freeGroup(bdescr *p)
+   ASSERT(RELAXED_LOAD(&p->free) != (P_)-1);
+ 
+ #if defined(BLOCK_ALLOC_DEBUG)
++  if (is_released(p)) {
++      reuse_group(p);
++  }
+   for (uint32_t i=0; i < p->blocks; i++) {
+       p[i].flags = 0;
+   }
+@@ -1010,6 +1048,7 @@ freeGroup(bdescr *p)
+           p->blocks += next->blocks;
+           ln = log_2(next->blocks);
+           dbl_link_remove(next, &free_list[node][ln]);
++          merge_released(p, next);
+           if (p->blocks == BLOCKS_PER_MBLOCK)
+           {
+               free_mega_group(p);
+@@ -1033,6 +1072,7 @@ freeGroup(bdescr *p)
+           ln = log_2(prev->blocks);
+           dbl_link_remove(prev, &free_list[node][ln]);
+           prev->blocks += p->blocks;
++          merge_released(prev, p);
+           if (prev->blocks >= BLOCKS_PER_MBLOCK)
+           {
+               free_mega_group(prev);
+@@ -1436,13 +1476,31 @@ reportUnmarkedBlocks (void)
+ void clear_free_list(void) {
+     for (uint32_t node = 0; node < n_numa_nodes; ++node) {
+         for (bdescr *bd = free_mblock_list[node]; bd != NULL; bd = bd->link) {
++            if (is_released(bd)) {
++                reuse_group(bd);
++            }
+             clear_blocks(bd);
+         }
+ 
+         for (int ln = 0; ln < NUM_FREE_LISTS; ++ln) {
+             for (bdescr *bd = free_list[node][ln]; bd != NULL; bd = bd->link) {
++                if (is_released(bd)) {
++                    reuse_group(bd);
++                }
+                 clear_blocks(bd);
+             }
          }
      }
  }
@@ -257,20 +470,44 @@ index f5c2124..0aeed2e 100644
 +    for (uint32_t node = 0; node < n_numa_nodes; ++node) {
 +        for (int ln = 0; ln < NUM_FREE_LISTS; ++ln) {
 +            for (bdescr *bd = free_list[node][ln]; bd != NULL; bd = bd->link) {
-+                osDiscardMemory(bd->start, (W_)bd->blocks * BLOCK_SIZE);
++                if (osDiscardMemory(bd->start, (W_)bd->blocks * BLOCK_SIZE)) {
++                    set_released(bd, true);
++                }
 +            }
 +        }
 +    }
 +}
 diff --git a/rts/sm/BlockAlloc.h b/rts/sm/BlockAlloc.h
-index 5adde6c..a7f9dfe 100644
+index 5adde6c..3c7899c 100644
 --- a/rts/sm/BlockAlloc.h
 +++ b/rts/sm/BlockAlloc.h
-@@ -33,5 +33,6 @@ extern W_ n_alloc_blocks;   // currently allocated blocks
+@@ -33,5 +33,28 @@ extern W_ n_alloc_blocks;   // currently allocated blocks
  extern W_ hw_alloc_blocks;  // high-water allocated blocks
  
  RTS_PRIVATE void clear_free_list(void);
 +RTS_PRIVATE void discard_free_list(void);
++
++INLINE_HEADER bool
++is_released (bdescr *bd STG_UNUSED)
++{
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++    return bd->flags & BF_RELEASED;
++#else
++    return false;
++#endif
++}
++
++INLINE_HEADER void
++set_released (bdescr *bd STG_UNUSED, bool released STG_UNUSED)
++{
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++    if (released) {
++        bd->flags |= BF_RELEASED;
++    } else {
++        bd->flags &= ~BF_RELEASED;
++    }
++#endif
++}
  
  #include "EndPrivate.h"
 diff --git a/rts/sm/GC.c b/rts/sm/GC.c
@@ -288,31 +525,156 @@ index 5a47e7f..6971ccf 100644
        traceEventMemReturn(cap, got, need, returned);
  
 diff --git a/rts/sm/OSMem.h b/rts/sm/OSMem.h
-index 6ccbc6d..8a78d03 100644
+index 6ccbc6d..3d38bea 100644
 --- a/rts/sm/OSMem.h
 +++ b/rts/sm/OSMem.h
-@@ -14,6 +14,7 @@ void osMemInit(void);
+@@ -14,6 +14,10 @@ void osMemInit(void);
  void *osGetMBlocks(uint32_t n);
  void osFreeMBlocks(void *addr, uint32_t n);
  void osReleaseFreeMemory(void);
-+void osDiscardMemory(void *at, W_ size);
++bool osDiscardMemory(void *at, W_ size);
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++void osReuseMemory(void *at, W_ size);
++#endif
  void osFreeAllMBlocks(void);
  size_t getPageSize (void);
  StgWord64 getPhysicalMemorySize (void);
 diff --git a/rts/sm/Storage.c b/rts/sm/Storage.c
-index b4fb7a4..2a518b1 100644
+index b4fb7a4..1b9cbb0 100644
 --- a/rts/sm/Storage.c
 +++ b/rts/sm/Storage.c
-@@ -1996,3 +1996,24 @@ void rts_clearMemory(void) {
+@@ -782,6 +782,9 @@ assignNurseryToCapability (Capability *cap, uint32_t n)
+     ASSERT(n < n_nurseries);
+     cap->r.rNursery = &nurseries[n];
+     cap->r.rCurrentNursery = nurseries[n].blocks;
++    if (is_released(nurseries[n].blocks)) {
++        reuseNurseryRun(nurseries[n].blocks);
++    }
+     newNurseryBlock(nurseries[n].blocks);
+     cap->r.rCurrentAlloc   = NULL;
+     ASSERT(cap->r.rCurrentNursery->node == cap->node);
+@@ -838,7 +841,9 @@ resetNurseries (void)
+             ASSERT(bd->gen_no == 0);
+             ASSERT(bd->gen == g0);
+             ASSERT(bd->node == capNoToNumaNode(n));
+-            IF_DEBUG(zero_on_gc, memset(bd->start, 0xaa, BLOCK_SIZE));
++            if (!is_released(bd)) {
++                IF_DEBUG(zero_on_gc, memset(bd->start, 0xaa, BLOCK_SIZE));
++            }
+         }
+     }
+ #endif
+@@ -1153,6 +1158,9 @@ allocateMightFail (Capability *cap, W_ n)
+             // pretty quickly now, because MAYBE_GC() will
+             // notice that CurrentNursery->link is NULL.
+         } else {
++            if (is_released(bd)) {
++                reuseNurseryRun(bd);
++            }
+             newNurseryBlock(bd);
+             // we have a block in the nursery: take it and put
+             // it at the *front* of the nursery list, and use it
+@@ -1253,6 +1261,9 @@ start_new_pinned_block(Capability *cap)
+     // via allocate().
+     bdescr *nbd = cap->r.rCurrentNursery->link;
+     if (nbd != NULL){
++      if (is_released(nbd)) {
++          reuseNurseryRun(nbd);
++      }
+       newNurseryBlock(nbd);
+       cap->r.rCurrentNursery->link = nbd->link;
+       if (nbd->link != NULL) {
+@@ -1960,6 +1971,9 @@ void rts_clearMemory(void) {
+ 
+     for (uint32_t i = 0; i < n_nurseries; ++i) {
+         for (bdescr *bd = nurseries[i].blocks; bd; bd = bd->link) {
++            if (is_released(bd)) {
++                reuseNurseryRun(bd);
++            }
+             clear_blocks(bd);
+         }
+     }
+@@ -1996,3 +2010,103 @@ void rts_clearMemory(void) {
  
      RELEASE_SM_LOCK;
  }
 +
-+void discardUnusedMemory(void) {
-+    ACQUIRE_SM_LOCK;
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++#define NURSERY_REUSE_BLOCKS 16
 +
-+    discard_free_list();
++static int
++compareBdescrs (const void *a, const void *b)
++{
++    const bdescr *x = *(bdescr *const *)a;
++    const bdescr *y = *(bdescr *const *)b;
++    return (x > y) - (x < y);
++}
 +
++static void
++sortNursery (bdescr *current)
++{
++    uint32_t n = 0;
++    for (bdescr *bd = current->link; bd != NULL; bd = bd->link) {
++        n++;
++    }
++    if (n < 2) {
++        return;
++    }
++    bdescr **blocks = stgMallocBytes(n * sizeof(bdescr *), "sortNursery");
++    n = 0;
++    for (bdescr *bd = current->link; bd != NULL; bd = bd->link) {
++        blocks[n++] = bd;
++    }
++    qsort(blocks, n, sizeof(bdescr *), compareBdescrs);
++    bdescr *prev = current;
++    for (uint32_t i = 0; i < n; i++) {
++        prev->link = blocks[i];
++        blocks[i]->u.back = prev;
++        prev = blocks[i];
++    }
++    prev->link = NULL;
++    stgFree(blocks);
++}
++
++static void
++discardNurseries (void)
++{
++    for (uint32_t i = 0; i < getNumCapabilities(); i++) {
++        bdescr *current = getCapability(i)->r.rCurrentNursery;
++        sortNursery(current);
++        bdescr *bd = current->link;
++        while (bd != NULL) {
++            bdescr *first = bd;
++            StgPtr start = bd->start;
++            StgPtr end = start;
++            for (; bd != NULL && bd->start == end; bd = bd->link) {
++                end += bd->blocks * BLOCK_SIZE_W;
++            }
++            if (osDiscardMemory(start, (W_)end - (W_)start)) {
++                for (; first != bd; first = first->link) {
++                    set_released(first, true);
++                }
++            }
++        }
++    }
++}
++
++void reuseNurseryRun(bdescr *bd) {
++    StgPtr start = bd->start;
++    StgPtr end = start;
++    for (uint32_t n = 0;
++         n < NURSERY_REUSE_BLOCKS && bd != NULL && bd->start == end && is_released(bd);
++         n++, bd = bd->link) {
++        set_released(bd, false);
++        end += bd->blocks * BLOCK_SIZE_W;
++    }
++    osReuseMemory(start, (W_)end - (W_)start);
++    IF_DEBUG(zero_on_gc, memset(start, 0xaa, (W_)end - (W_)start));
++}
++#else
++static void
++discardNurseries (void)
++{
 +    for (uint32_t i = 0; i < getNumCapabilities(); i++) {
 +        bdescr *bd = getCapability(i)->r.rCurrentNursery->link;
 +        while (bd != NULL) {
@@ -325,47 +687,63 @@ index b4fb7a4..2a518b1 100644
 +            IF_DEBUG(zero_on_gc, memset(start, 0xaa, (W_)end - (W_)start));
 +        }
 +    }
++}
++#endif
++
++void discardUnusedMemory(void) {
++    ACQUIRE_SM_LOCK;
++
++    discard_free_list();
++    discardNurseries();
 +
 +    RELEASE_SM_LOCK;
 +}
 diff --git a/rts/sm/Storage.h b/rts/sm/Storage.h
-index fdd1a59..7a85d60 100644
+index fdd1a59..ed70e1c 100644
 --- a/rts/sm/Storage.h
 +++ b/rts/sm/Storage.h
-@@ -130,6 +130,8 @@ extern bdescr *exec_block;
+@@ -130,6 +130,14 @@ extern bdescr *exec_block;
  
  void move_STACK (StgStack *src, StgStack *dest);
  
 +void discardUnusedMemory (void);
 +
++#if defined(darwin_HOST_OS) || defined(ios_HOST_OS)
++void reuseNurseryRun (bdescr *bd);
++#else
++INLINE_HEADER void reuseNurseryRun (bdescr *bd STG_UNUSED) {}
++#endif
++
  /* -----------------------------------------------------------------------------
     Note [STATIC_LINK fields]
     ~~~~~~~~~~~~~~~~~~~~~~~~~
 diff --git a/rts/wasm/OSMem.c b/rts/wasm/OSMem.c
-index d01b336..2f9d003 100644
+index d01b336..c19b194 100644
 --- a/rts/wasm/OSMem.c
 +++ b/rts/wasm/OSMem.c
-@@ -68,6 +68,10 @@ void osBindMBlocksToNode(
+@@ -68,6 +68,11 @@ void osBindMBlocksToNode(
  {
  }
  
-+void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++bool osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
 +{
++    return false;
 +}
 +
  StgWord64 getPhysicalMemorySize (void)
  {
      return 1ULL << 32;
 diff --git a/rts/win32/OSMem.c b/rts/win32/OSMem.c
-index 6cccc4d..819fa3d 100644
+index 6cccc4d..c518820 100644
 --- a/rts/win32/OSMem.c
 +++ b/rts/win32/OSMem.c
-@@ -360,6 +360,10 @@ void osReleaseFreeMemory(void)
+@@ -360,6 +360,11 @@ void osReleaseFreeMemory(void)
      free_blocks = head_fb.next;
  }
  
-+void osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
++bool osDiscardMemory(void *at STG_UNUSED, W_ size STG_UNUSED)
 +{
++    return false;
 +}
 +
  void
