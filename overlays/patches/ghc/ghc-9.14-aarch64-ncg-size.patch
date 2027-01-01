@@ -21,19 +21,9 @@ index b52e6e3..f194e49 100644
                  return $ concatOL [code_x, code_y,
                                     toOL [CMP x' y', (annExpr expr (BCOND cmp (TBlock bid)))]]
 diff --git a/compiler/GHC/CmmToAsm/AArch64/Ppr.hs b/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
-index 311acc7..c7379be 100644
 --- a/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
 +++ b/compiler/GHC/CmmToAsm/AArch64/Ppr.hs
-@@ -78,6 +78,8 @@ pprLabel platform lbl =
- 
- -- | Print appropriate alignment for the given section type.
- pprAlignForSection :: IsDoc doc => Platform -> SectionType -> doc
-+pprAlignForSection _platform Text
-+    = line (text "\t.balign 4")
- pprAlignForSection _platform _seg
-     -- .balign is stable, whereas .align is platform dependent.
-     = line (text "\t.balign 8") --  always 8
-@@ -494,6 +496,11 @@ pprInstr platform instr = case instr of
+@@ -494,6 +494,11 @@ pprInstr platform instr = case instr of
          op_ldr o1 (ldr') $$
          op_add o1 (check_off off)
  
@@ -45,7 +35,7 @@ index 311acc7..c7379be 100644
    LDR _f o1 (OpImm (ImmIndex lbl off)) ->
      let (adrp', add') = op_adrp_reloc_local $ pprAsmLabel platform lbl in
      op_adrp o1 (adrp') $$
-@@ -563,7 +570,9 @@ pprInstr platform instr = case instr of
+@@ -563,7 +568,9 @@ pprInstr platform instr = case instr of
            OSMinGW32 -> (asm_lbl, text ":lo12:" <> asm_lbl)
            os' -> pgmError $ "GHC.CmmToAsm.AArch64.Ppr.op_adrp_reloc_local : " ++ show os' ++ " is unsuppported by relocations"
  
